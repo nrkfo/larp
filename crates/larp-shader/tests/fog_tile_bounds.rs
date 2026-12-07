@@ -41,8 +41,8 @@ fn bounds_compares() -> [(usize, usize); 2] {
 // with the surviving lanes still active.
 fn append_lanes(
     compares: [(usize, usize); 2],
-    size: [usize; 2],
-    tiles: [[usize; 2]; 4],
+    size: [u32; 2],
+    tiles: [[u32; 2]; 4],
 ) -> Option<[bool; 4]> {
     let mut exec = [true; 4];
     for (dimension, coordinate) in compares {
@@ -55,7 +55,7 @@ fn append_lanes(
 
 #[test]
 fn partial_fog_groups_only_reserve_visible_tiles() {
-    const SIZES: [usize; 5] = [1, 2, 159, 160, 161];
+    const SIZES: [u32; 5] = [1, 2, 159, 160, 161];
     let compares = bounds_compares();
     for width in SIZES {
         for height in SIZES {
@@ -80,14 +80,14 @@ fn partial_fog_groups_only_reserve_visible_tiles() {
                             }
                         }
                     }
-                    assert_eq!(lists[1].len(), split.min(n) * size[1 - axis]);
-                    let mut seen = vec![false; width * height];
+                    assert_eq!(lists[1].len(), (split.min(n) * size[1 - axis]) as usize);
+                    let mut seen = vec![false; (width * height) as usize];
                     for [x, y] in lists.into_iter().flatten() {
                         assert!(
                             x < width && y < height,
                             "tile ({x},{y}) outside {width}x{height}"
                         );
-                        let slot = &mut seen[y * width + x];
+                        let slot = &mut seen[(y * width + x) as usize];
                         assert!(!*slot, "duplicate tile ({x},{y}) in {width}x{height}");
                         *slot = true;
                     }
@@ -97,6 +97,51 @@ fn partial_fog_groups_only_reserve_visible_tiles() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn fog_guard_checks_unsigned_coordinates_before_append() {
+    let compares = bounds_compares();
+    for axis in 0..2 {
+        // -1 and INT_MIN as register bits. A high coordinate on one axis
+        // must not alias a visible tile via packing or slot arithmetic.
+        let tiles_at = |values: [u32; 4]| {
+            values.map(|value| {
+                let mut tile = [0, 0];
+                tile[axis] = value;
+                tile
+            })
+        };
+        assert_eq!(
+            append_lanes(
+                compares,
+                [160, 160],
+                tiles_at([159, 160, u32::MAX, 1 << 31])
+            ),
+            Some([true, false, false, false])
+        );
+
+        // Predicate-only limits, independent of supported texture extents.
+        // Exercise both sides of the unsigned sign bit and the largest
+        // representable bound without allocating a grid or adding one to MAX.
+        for (bound, coords, expected) in [
+            (0, [0, 1, 1 << 31, u32::MAX], None),
+            (
+                1 << 31,
+                [i32::MAX as u32, 1 << 31, u32::MAX - 1, u32::MAX],
+                Some([true, false, false, false]),
+            ),
+            (
+                u32::MAX,
+                [i32::MAX as u32, 1 << 31, u32::MAX - 1, u32::MAX],
+                Some([true, true, true, false]),
+            ),
+        ] {
+            let mut size = [1, 1];
+            size[axis] = bound;
+            assert_eq!(append_lanes(compares, size, tiles_at(coords)), expected);
         }
     }
 }
