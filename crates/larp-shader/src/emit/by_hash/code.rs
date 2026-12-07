@@ -754,6 +754,8 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // reconstruction tiles per group. The final group can extend one tile
     // past the visible grid on either axis. Padding must never take a slot
     // from either compacted list. Use the same dimensions as the list stride.
+    // A 16384x16384 D3D12 fog image has at most 2048x2048 8x8 tiles,
+    // so even two lists of width*height entries fit signed 32-bit indices.
     // Keep the last instruction at its original offset: the code is followed
     // by a PC-relative lookup table read during the preceding texture work.
     Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x708, to: 0x718,

@@ -145,3 +145,24 @@ fn fog_guard_checks_unsigned_coordinates_before_append() {
         }
     }
 }
+
+#[test]
+fn largest_fog_grid_keeps_both_lists_addressable() {
+    // D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION, in texels. The reconstruction
+    // dispatch processes 8x8 texels per tile.
+    const D3D12_TEXTURE_AXIS: u32 = 16_384;
+    let axis = D3D12_TEXTURE_AXIS.div_ceil(8);
+    let last = axis - 1;
+    let tiles = [[last, last], [axis, last], [last, axis], [u32::MAX, last]];
+    assert_eq!(
+        append_lanes(bounds_compares(), [axis, axis], tiles),
+        Some([true, false, false, false])
+    );
+
+    // The shader has a signed 32-bit stride and adds the list-local index
+    // to either zero or that stride. Check the last possible entry.
+    let axis = i32::try_from(axis).unwrap();
+    let stride = axis.checked_mul(axis).unwrap();
+    assert_eq!(stride, 4_194_304);
+    assert_eq!(stride.checked_add(stride - 1), Some(8_388_607));
+}
