@@ -1180,4 +1180,9 @@ mod tiled_shadow_tests {
             assert!(stripped_gone_of(h), "{h:#018x}");
         }
     }
+
+    #[test]
+    fn cull_water_patches_calming_info_uses_idle_lds_guard() {
+        assert!(idle_lds_reads_of(0xcbf9b65f2249ba96));
+    }
 }
