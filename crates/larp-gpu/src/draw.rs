@@ -391,6 +391,7 @@ pub(crate) struct State {
     /// whether a topology was set, the render target and depth handles, the
     /// viewports, the scissors, the blend factor and the stencil reference.
     topology_set: bool,
+    host_topology: Option<u32>,
     target_handles: Vec<u64>,
     depth_handle: u64,
     targets_set: bool,
@@ -400,13 +401,22 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    host_targets_valid: bool,
+    host_target_ptrs: Vec<usize>,
+    host_depth_ptr: usize,
     viewports: Vec<D3D12_VIEWPORT>,
+    host_viewports_valid: bool,
     scissors: Vec<RECT>,
+    host_scissors_valid: bool,
     /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
     hud_scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
+    host_blend_valid: bool,
     stencil: Option<u32>,
+    host_stencil_valid: bool,
     depth_bounds: Option<[f32; 2]>,
+    host_depth_bounds_valid: bool,
+    seen_pipelines: crate::host::FastSet<usize>,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -778,12 +788,13 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    viewed: Vec<(u32, ResourceType)>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -792,6 +803,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
     }
 }
 
@@ -2368,17 +2380,27 @@ impl State {
             targets_noted,
             topology,
             topology_set,
+            host_topology,
             target_handles,
             depth_handle,
             targets_set,
             target_views,
             depth_view,
+            host_targets_valid,
+            host_target_ptrs,
+            host_depth_ptr,
             viewports,
+            host_viewports_valid,
             scissors,
+            host_scissors_valid,
             hud_scissors,
             blend,
+            host_blend_valid,
             stencil,
+            host_stencil_valid,
             depth_bounds,
+            host_depth_bounds_valid,
+            seen_pipelines,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -2428,17 +2450,27 @@ impl State {
         *targets_noted = None;
         *topology = 0;
         *topology_set = false;
+        *host_topology = None;
         target_handles.reuse();
         *depth_handle = 0;
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        *host_targets_valid = false;
+        host_target_ptrs.reuse();
+        *host_depth_ptr = 0;
         viewports.reuse();
+        *host_viewports_valid = false;
         scissors.reuse();
+        *host_scissors_valid = false;
         hud_scissors.reuse();
         *blend = None;
+        *host_blend_valid = false;
         *stencil = None;
+        *host_stencil_valid = false;
         *depth_bounds = None;
+        *host_depth_bounds_valid = false;
+        seen_pipelines.reuse();
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -2660,14 +2692,18 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        self.heaps = [0; 2];
-        self.heap_tables = Default::default();
+        let mut new_heaps = [0usize; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                new_heaps[usize::from(samplers)] = h as usize;
             }
         }
+        if crate::perf_flags::opt_state_dedup() && new_heaps == self.heaps {
+            return;
+        }
+        self.heaps = new_heaps;
+        self.heap_tables = Default::default();
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
@@ -2724,6 +2760,21 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+        if crate::perf_flags::opt_state_dedup() {
+            let mut changed = false;
+            for (i, v) in views.iter().enumerate() {
+                if let Some(slot) = self.vertex.get_mut(start as usize + i)
+                    && !vertex_view_eq(*slot, *v)
+                {
+                    *slot = *v;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.input_vertex = None;
+            }
+            return;
+        }
         self.input_vertex = None;
         for (i, v) in views.iter().enumerate() {
             if let Some(slot) = self.vertex.get_mut(start as usize + i) {
@@ -2733,20 +2784,93 @@ impl State {
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
+        let default = VertexView::default();
+        if crate::perf_flags::opt_state_dedup() {
+            let mut changed = false;
+            for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
+                if !vertex_view_eq(*slot, default) {
+                    *slot = default;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.input_vertex = None;
+            }
+            return;
+        }
         self.input_vertex = None;
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
+            *slot = default;
         }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
+        let next = view.copied().unwrap_or_default();
+        if crate::perf_flags::opt_state_dedup() && index_view_eq(self.index, next) {
+            return;
+        }
         self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        self.index = next;
+    }
+
+    fn targets_match(
+        &self,
+        handles: &[u64],
+        new_depth: Option<&crate::descriptor::RtvRecord>,
+    ) -> bool {
+        if handles.len() != self.target_views.len() || handles.len() != self.host_target_ptrs.len() {
+            return false;
+        }
+        for ((&h, prev_rec), &old_ptr) in handles
+            .iter()
+            .zip(&self.target_views)
+            .zip(&self.host_target_ptrs)
+        {
+            let Some(cur) = crate::descriptor::rtv_record(h) else {
+                return false;
+            };
+            if cur != *prev_rec {
+                return false;
+            }
+            let ptr = crate::resource::host_resource(cur.resource)
+                .map_or(0, |t| t.as_raw() as usize);
+            if ptr != old_ptr {
+                return false;
+            }
+        }
+        let (depth_ptr, depth_st) = match new_depth {
+            Some(record) => match crate::resource::host_resource(record.resource) {
+                Some(tex) => (
+                    tex.as_raw() as usize,
+                    depth_state(tex, record.depth_desc().as_ref()),
+                ),
+                None => (0, DEPTH_WRITE),
+            },
+            None => (0, DEPTH_WRITE),
+        };
+        depth_ptr == self.host_depth_ptr && depth_st == self.depth_state
     }
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
         if crate::host::host().is_none() {
+            return;
+        }
+        let new_depth_view = crate::descriptor::dsv_record(depth);
+        let unordered_depth = new_depth_view
+            .is_some_and(|record| crate::resource::depth_and_unordered(record.resource));
+        if !cfg!(feature = "diagnostics")
+            && crate::perf_flags::opt_state_dedup()
+            && self.targets_set
+            && self.host_targets_valid
+            && self.target_handles.as_slice() == handles
+            && self.depth_handle == depth
+            && self.depth_view == new_depth_view
+            && self.targets_match(handles, new_depth_view.as_ref())
+        {
+            if unordered_depth {
+                crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         self.target_handles.clear();
@@ -2763,8 +2887,8 @@ impl State {
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
-        if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
+        self.depth_view = new_depth_view;
+        if unordered_depth {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
         self.targets_viewed(list);
@@ -2780,10 +2904,12 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        self.host_target_ptrs.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
+                self.host_target_ptrs.push(0);
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -2798,16 +2924,19 @@ impl State {
                 }
                 continue;
             };
+            self.host_target_ptrs.push(texture.as_raw() as usize);
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
         }
         self.depth = 0;
+        self.host_depth_ptr = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
+            self.host_depth_ptr = texture.as_raw() as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -2823,6 +2952,7 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        self.host_targets_valid = true;
         self.scratch.rtvs = rtvs;
     }
 
@@ -2961,6 +3091,16 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.host_topology = None;
+        self.host_viewports_valid = false;
+        self.host_scissors_valid = false;
+        self.host_blend_valid = false;
+        self.host_stencil_valid = false;
+        self.host_depth_bounds_valid = false;
+        self.host_targets_valid = false;
+        self.host_target_ptrs.clear();
+        self.host_depth_ptr = 0;
+        self.seen_pipelines.clear();
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -2974,18 +3114,22 @@ impl State {
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
+            self.host_viewports_valid = true;
         }
         if !self.scissors.is_empty() {
             crate::draw::scissors(list, &self.scissors);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
+            self.host_blend_valid = true;
         }
         if let Some(reference) = self.stencil {
             crate::draw::stencil_ref(list, reference);
+            self.host_stencil_valid = true;
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+            self.host_depth_bounds_valid = true;
         }
     }
 
@@ -3383,14 +3527,16 @@ impl State {
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso_raw = p.pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            self.host_pipeline = pso_raw;
+            if !crate::perf_flags::opt_state_dedup() || self.seen_pipelines.insert(pso_raw) {
+                list.used_pipeline(&p.name);
+                // The title may release the pipeline before it submits the list.
+                list.keep_pair(&p.pso, &p.root);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -5279,13 +5425,15 @@ impl State {
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut viewed = std::mem::take(&mut self.scratch.viewed);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed);
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        self.scratch.viewed = viewed;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -5316,7 +5464,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        (words, starts, selected, viewed): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>, &mut Vec<(u32, ResourceType)>),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5431,15 +5579,17 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            viewed.clear();
+            viewed.extend(
+                built
+                    .bytes
+                    .iter()
+                    .filter(|&&k| {
+                        let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                        (table_plan.every_slot || slot) && reads.has(u32::from(k))
+                    })
+                    .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))),
+            );
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5478,7 +5628,7 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for &(k, kind) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -8118,5 +8268,95 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[inline]
+fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.TopLeftX.to_bits() == y.TopLeftX.to_bits()
+                && x.TopLeftY.to_bits() == y.TopLeftY.to_bits()
+                && x.Width.to_bits() == y.Width.to_bits()
+                && x.Height.to_bits() == y.Height.to_bits()
+                && x.MinDepth.to_bits() == y.MinDepth.to_bits()
+                && x.MaxDepth.to_bits() == y.MaxDepth.to_bits()
+        })
+}
+
+#[inline]
+fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom
+        })
+}
+
+#[inline]
+fn blend_eq(a: Option<[f32; 4]>, b: Option<[f32; 4]>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => [0, 1, 2, 3].into_iter().all(|i| x[i].to_bits() == y[i].to_bits()),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn depth_bounds_eq(a: Option<[f32; 2]>, b: Option<[f32; 2]>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x[0].to_bits() == y[0].to_bits() && x[1].to_bits() == y[1].to_bits(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn vertex_view_eq(a: VertexView, b: VertexView) -> bool {
+    a.address == b.address && a.size == b.size && a.stride == b.stride
+}
+
+#[inline]
+fn index_view_eq(a: IndexView, b: IndexView) -> bool {
+    a.address == b.address && a.size == b.size && a.format == b.format
+}
+
+#[cfg(test)]
+mod state_dedup_tests {
+    use super::*;
+
+    #[test]
+    fn bit_exact_fixed_state_comparisons() {
+        let vp1 = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 1920.0,
+            Height: 1080.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let mut vp_neg_zero = vp1;
+        vp_neg_zero.MinDepth = -0.0;
+        assert!(viewports_eq(&[vp1], &[vp1]));
+        assert!(!viewports_eq(&[vp1], &[vp_neg_zero]));
+
+        let mut vp_nan = vp1;
+        vp_nan.Width = f32::NAN;
+        assert!(viewports_eq(&[vp_nan], &[vp_nan]));
+        assert!(!viewports_eq(&[vp1], &[vp_nan]));
+
+        assert!(blend_eq(Some([1.0, 0.5, 0.0, 1.0]), Some([1.0, 0.5, 0.0, 1.0])));
+        assert!(!blend_eq(Some([1.0, 0.5, 0.0, 1.0]), Some([1.0, 0.5, -0.0, 1.0])));
+        assert!(!blend_eq(Some([1.0; 4]), None));
+
+        assert!(depth_bounds_eq(Some([0.0, 1.0]), Some([0.0, 1.0])));
+        assert!(!depth_bounds_eq(Some([-0.0, 1.0]), Some([0.0, 1.0])));
+
+        let v = VertexView { address: 0x1000, size: 64, stride: 16 };
+        assert!(vertex_view_eq(v, v));
+        assert!(!vertex_view_eq(v, VertexView { stride: 32, ..v }));
+
+        let i = IndexView { address: 0x2000, size: 128, format: 57 };
+        assert!(index_view_eq(i, i));
+        assert!(!index_view_eq(i, IndexView { format: 42, ..i }));
     }
 }
