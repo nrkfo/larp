@@ -10372,6 +10372,15 @@ impl Host {
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
+    /// Frame generation reads its input copies on the graphics queue, but
+    /// neither its bare list nor Streamline's present is a title submission
+    /// whose value waits would order that read. Put it behind every compute
+    /// submission already signalled on the host queue, through the usual wait.
+    pub(crate) fn order_frame_generation(&self) {
+        let compute = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+        self.order(crate::queues::GRAPHICS, compute, crate::queues::WHY_SHARED);
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// other queue has run what is signalled on its fence up to `value` (a
     /// value signalled already): a wait on the queue, unless it was told
@@ -17501,6 +17510,19 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            // XeSS frame generation: consume any pre-UI copy (`hudless`) in 1-plane mode, and tag
+            // either that / the whole base plane, or `&back` right after drawing the scaled base plane
+            // and before blending `over` planes (so hudless resolution always matches the back buffer).
+            let xefg_active = !streamline && crate::xefg::presents();
+            let xefg_hudless = if xefg_active { crate::hudless::presented(&shown.texture) } else { None };
+            let mut xefg_lease = None;
+            if xefg_active && whole {
+                if let Some(ref bare) = xefg_hudless && over.is_empty() {
+                    xefg_lease = crate::xefg::tag(self, list, bare, D3D12_RESOURCE_STATE_COPY_DEST, [width, height]);
+                } else {
+                    xefg_lease = crate::xefg::tag(self, list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]);
+                }
+            }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -17517,6 +17539,9 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    if xefg_active {
+                        xefg_lease = crate::xefg::tag(self, list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]);
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -17571,6 +17596,12 @@ impl Host {
                 // Until the list that copies from it has run.
                 retire(panel);
             }
+            if let Some(lease) = xefg_lease {
+                retire_release(0, lease);
+            }
+            if let Some(bare) = xefg_hudless {
+                retire_release(0, bare);
+            }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
@@ -17579,10 +17610,14 @@ impl Host {
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                } else {
+                    crate::xefg::before_present();
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {
                     crate::slfg::after_present();
+                } else {
+                    crate::xefg::after_present();
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -17698,9 +17733,14 @@ impl Host {
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                None => {
+                    match crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc) {
+                        Some(intel) => intel,
+                        None => factory
+                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?,
+                    }
+                }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen

@@ -166,6 +166,7 @@ fn wanted() -> bool {
 ///   generates at each present without a count of ours.
 fn fg_enabled() -> bool {
     crate::dlssfg::generated_each() != 0
+        || crate::xefg::status().is_some()
         || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
 }
 

@@ -32,6 +32,13 @@
 //! different threads, and it records the next frame while this one is still
 //! to be presented; so what [`dispatched`] gathers waits by title list until
 //! that list is submitted ([`submitted`], on the thread that also presents).
+//! The copies come from a small ring, not one shared pair: a title compute
+//! list may write the next frame while frame generation still reads the last
+//! on the graphics queue. A pair stays claimed from its dispatch until the
+//! native generation fence passes its read, or until a later Streamline
+//! present; a graphics fence wait puts each read after the title's copies.
+//! `LARP_FG_SINGLE_INPUT_COPY=1` selects the old single pair and no
+//! cross-queue wait, for a pre-fix A/B run.
 //!
 //! At a present the frames between the last picture and this one are
 //! generated on a list of ours and the first is shown at once; the others
@@ -298,6 +305,14 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    if crate::xefg::presents() {
+        return match crate::xefg::status() {
+            Some((version, shown)) => {
+                format!("Intel XeSS {version} {shown}x generates (chosen in the launcher); these entries count in a run without it.")
+            }
+            None => "Intel XeSS frame generation is on (chosen in the launcher), waiting for the upscaler's frames; these entries count in a run without it.".to_owned(),
+        };
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -804,9 +819,105 @@ struct InputCopies {
     made_for: [(u64, u32, i32); 2],
 }
 
+/// The most pairs in use at once: one being written, and older ones frame
+/// generation may still be reading on another queue.
+const INPUT_COPY_PAIRS: usize = 3;
+
+struct CopyPair {
+    copies: Arc<InputCopies>,
+    /// Taken at the dispatch, before the title can record the next frame.
+    /// The list holds one claim until it has run; the consumer changes its
+    /// own into the point its read ends.
+    claims: usize,
+    /// Our native frame generation list's fence and the value behind its read.
+    native: Option<(ID3D12Fence, u64)>,
+    /// The Streamline present the copies were tagged for.
+    streamline: Option<u64>,
+}
+
+impl CopyPair {
+    fn free(&mut self, streamline_present: u64) -> bool {
+        let native_done = self.native.as_ref().is_some_and(|(fence, value)| {
+            // SAFETY: a live fence, only queried.
+            (unsafe { fence.GetCompletedValue() }) >= *value
+        });
+        if native_done {
+            self.native = None;
+        }
+        // `eValidUntilPresent` covers the present the tags name. Keep the
+        // pair until the following one: Streamline retires frame tags with
+        // later bookkeeping, and the title records the next frame first.
+        if self.streamline.is_some_and(|used| used < streamline_present) {
+            self.streamline = None;
+        }
+        self.claims == 0 && self.native.is_none() && self.streamline.is_none()
+    }
+}
+
+#[derive(Default)]
+struct CopyPool {
+    pairs: Vec<CopyPair>,
+}
+
+/// A dispatch's claim on a pair. Dropping an unused dispatch lets the pair
+/// go; a consumer retires it with the point after which its read has ended.
+struct CopyLease {
+    copies: Arc<InputCopies>,
+    retired: bool,
+}
+
+impl CopyLease {
+    fn new(copies: Arc<InputCopies>) -> Self {
+        Self { copies, retired: false }
+    }
+
+    fn native(&mut self, fence: &ID3D12Fence, value: u64) {
+        let mut pool = held(&COPIES);
+        if let Some(pair) = pool.pairs.iter_mut().find(|pair| Arc::ptr_eq(&pair.copies, &self.copies)) {
+            pair.claims = pair.claims.saturating_sub(1);
+            pair.native = Some((fence.clone(), value));
+        }
+        self.retired = true;
+    }
+
+    fn streamline(mut self, present: u64) -> Box<dyn std::any::Any + Send> {
+        let mut pool = held(&COPIES);
+        if let Some(pair) = pool.pairs.iter_mut().find(|pair| Arc::ptr_eq(&pair.copies, &self.copies)) {
+            pair.claims = pair.claims.saturating_sub(1);
+            pair.streamline = Some(present);
+        }
+        self.retired = true;
+        drop(pool);
+        Box::new(self)
+    }
+}
+
+impl Clone for CopyLease {
+    fn clone(&self) -> Self {
+        let mut pool = held(&COPIES);
+        if let Some(pair) = pool.pairs.iter_mut().find(|pair| Arc::ptr_eq(&pair.copies, &self.copies)) {
+            pair.claims += 1;
+        }
+        Self { copies: self.copies.clone(), retired: false }
+    }
+}
+
+impl Drop for CopyLease {
+    fn drop(&mut self) {
+        if self.retired {
+            return;
+        }
+        let mut pool = held(&COPIES);
+        if let Some(pair) = pool.pairs.iter_mut().find(|pair| Arc::ptr_eq(&pair.copies, &self.copies)) {
+            pair.claims = pair.claims.saturating_sub(1);
+        }
+    }
+}
+
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
     copies: Arc<InputCopies>,
+    lease: CopyLease,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
@@ -821,7 +932,10 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+static COPIES: Mutex<CopyPool> = Mutex::new(CopyPool { pairs: Vec::new() });
+/// Monotonic, unlike the reporting counter in `crate::slfg`: advanced before
+/// every Streamline present, including one without inputs.
+static STREAMLINE_PRESENT: AtomicU64 = AtomicU64::new(0);
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -849,6 +963,7 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
 static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
+static COPIES_BUSY: AtomicU64 = AtomicU64::new(0);
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
@@ -883,35 +998,138 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+/// `LARP_FG_SINGLE_INPUT_COPY=1`: the old one pair, reused whether or not
+/// frame generation still reads it, and no cross-queue wait, for a pre-fix A/B run.
+/// The fixed path is the default.
+pub(crate) fn single_input_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let single = std::env::var_os("LARP_FG_SINGLE_INPUT_COPY").is_some_and(|v| v == "1");
+        if single {
+            tracing::info!("frame generation: the old single input copy pair and no cross-queue wait (LARP_FG_SINGLE_INPUT_COPY=1)");
+        }
+        single
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CopyChoice {
+    Reuse(usize),
+    Make,
+    Reset,
+    Busy,
+}
+
+/// Pure ring selection, with no host objects: a format change retires the
+/// whole pool; otherwise take a free pair, grow to the cap, or step aside.
+fn copy_choice(format_changed: bool, free: &[bool], single: bool) -> CopyChoice {
+    if format_changed {
+        return CopyChoice::Reset;
+    }
+    if single && !free.is_empty() {
+        return CopyChoice::Reuse(0);
+    }
+    if let Some(index) = free.iter().position(|free| *free) {
+        return CopyChoice::Reuse(index);
+    }
+    let cap = if single { 1 } else { INPUT_COPY_PAIRS };
+    if free.len() < cap { CopyChoice::Make } else { CopyChoice::Busy }
+}
+
+#[cfg(test)]
+mod copy_ring_tests {
+    use super::{CopyChoice, INPUT_COPY_PAIRS, copy_choice};
+
+    #[test]
+    fn the_first_free_pair_is_taken() {
+        assert_eq!(copy_choice(false, &[false, true, false], false), CopyChoice::Reuse(1));
+        assert_eq!(copy_choice(false, &[true, false, false], false), CopyChoice::Reuse(0));
+    }
+
+    #[test]
+    fn the_ring_grows_to_its_cap_then_steps_aside() {
+        assert_eq!(copy_choice(false, &[], false), CopyChoice::Make);
+        assert_eq!(copy_choice(false, &[false], false), CopyChoice::Make);
+        assert_eq!(copy_choice(false, &[false, false], false), CopyChoice::Make);
+        assert_eq!(copy_choice(false, &[false; INPUT_COPY_PAIRS], false), CopyChoice::Busy);
+    }
+
+    #[test]
+    fn a_format_change_resets_even_a_full_busy_ring() {
+        assert_eq!(copy_choice(true, &[false; INPUT_COPY_PAIRS], false), CopyChoice::Reset);
+    }
+
+    #[test]
+    fn the_ab_switch_reuses_the_old_busy_pair() {
+        assert_eq!(copy_choice(false, &[], true), CopyChoice::Make);
+        assert_eq!(copy_choice(false, &[false], true), CopyChoice::Reuse(0));
+    }
+}
+
+/// A lease on a pair for these textures. A busy pair is never handed to a
+/// later title list: at the cap this frame goes without copied inputs.
+fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<CopyLease> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    let made_for = [depth_key, vectors_key];
+    let single = single_input_copy();
+    let mut pool = held(&COPIES);
+    let format_changed = pool.pairs.first().is_some_and(|pair| pair.copies.made_for != made_for);
+    let present = STREAMLINE_PRESENT.load(Relaxed);
+    // On the stack: this runs every dispatch, and the pool never grows past
+    // its cap.
+    let mut free = [false; INPUT_COPY_PAIRS];
+    for (slot, pair) in free.iter_mut().zip(pool.pairs.iter_mut()) {
+        *slot = pair.free(present);
     }
-    // As the title's, less what only its own use needs: a copy is written
-    // by copies and read by the feature.
-    let like = |mut desc: D3D12_RESOURCE_DESC| {
-        desc.Alignment = 0;
-        desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-        desc
-    };
-    let made = Arc::new(InputCopies {
-        depth: texture(&like(depth_desc), INPUT_REST)?,
-        vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: [depth_key, vectors_key],
-    });
-    COPIES_MADE.fetch_add(1, Relaxed);
-    tracing::debug!(
-        depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
-        motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
-        "frame generation: copies of the frame's depth and motion vectors made"
-    );
-    *slot = Some(made.clone());
-    Some(made)
+    let pairs = pool.pairs.len().min(INPUT_COPY_PAIRS);
+    let choice = copy_choice(format_changed, &free[..pairs], single);
+    if choice == CopyChoice::Reset {
+        pool.pairs.clear();
+    }
+    if matches!(choice, CopyChoice::Make | CopyChoice::Reset) {
+        // As the title's, less what only its own use needs: a copy is written
+        // by copies and read by the feature.
+        let like = |mut desc: D3D12_RESOURCE_DESC| {
+            desc.Alignment = 0;
+            desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            desc
+        };
+        let made = Arc::new(InputCopies {
+            depth: texture(&like(depth_desc), INPUT_REST)?,
+            vectors: texture(&like(vectors_desc), INPUT_REST)?,
+            made_for,
+        });
+        pool.pairs.push(CopyPair { copies: made.clone(), claims: 1, native: None, streamline: None });
+        COPIES_MADE.fetch_add(1, Relaxed);
+        tracing::debug!(
+            pair = pool.pairs.len(),
+            depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
+            motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
+            "frame generation: copies of the frame's depth and motion vectors made"
+        );
+        return Some(CopyLease::new(made));
+    }
+    match choice {
+        CopyChoice::Reuse(index) => {
+            let pair = &mut pool.pairs[index];
+            pair.claims += 1;
+            Some(CopyLease::new(pair.copies.clone()))
+        }
+        CopyChoice::Busy => {
+            COPIES_BUSY.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    pairs = pool.pairs.len(),
+                    "frame generation: every input copy pair is still being read; this frame's inputs are not copied \
+                     (said once; counted)"
+                );
+            }
+            None
+        }
+        CopyChoice::Make | CopyChoice::Reset => None,
+    }
 }
 
 /// What the card's time in [`dispatched`]'s copies goes under
@@ -922,15 +1140,16 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline's (`crate::slfg`) and Intel XeSS's (`crate::xefg`) frame generation tag the same copies.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::on() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let Some(lease) = input_copies(depth, vectors) else { return };
+    let copies = &lease.copies;
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -951,10 +1170,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
     }
-    list.hold(Box::new(copies.clone()));
+    // Even if these inputs are dropped before a present, the recorded list
+    // may still run: its own claim keeps the pair out of the ring until then.
+    list.hold(Box::new(lease.clone()));
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
-        copies,
+        copies: copies.clone(),
+        lease,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
@@ -996,6 +1218,46 @@ pub(crate) fn discard_recording(list: This) {
     let _ = take_pending(&mut pending, list as usize);
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
+
+/// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next: our copies of its depth
+/// and motion vectors (with a lease retired once the present list runs), the part of the motion vectors used, their
+/// scale, the jitter, a reset, the flags, and the camera as world-to-view and view-to-clip matrices (row vectors,
+/// row-major), if the title's record is its camera. From MrEikka/jaxe.
+pub(crate) struct XefgInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) lease: Box<dyn std::any::Any + Send>,
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    pub(crate) vectors_jittered: bool,
+    pub(crate) vectors_at_output: bool,
+    pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+}
+
+/// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.
+pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
+    let i = held(&SUBMITTED).take()?;
+    let camera = i.camera.as_ref().and_then(|c| View::of(c, &i)).map(|v| (single(&v.from_world), single(&v.to_clip)));
+    Some(XefgInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        lease: Box::new(i.lease),
+        vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale,
+        jitter: i.jitter,
+        reset: i.reset,
+        depth_inverted: i.depth_inverted,
+        vectors_jittered: i.vectors_jittered,
+        vectors_at_output: i.vectors_at_output,
+        camera,
+    })
+}
+
+/// The state our input copies rest in between lists.
+pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
 
 /// The title submits `lists`, in this order, on the thread that presents:
 /// on the card's queue now, or held by their queue and run by the next
@@ -1168,7 +1430,9 @@ fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
 struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
-    over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    /// Up to 3 sets of overlay plane copies when AMD's proxy swap chain reads
+    /// them asynchronously (`crate::fsrfg::present_callback`), else 1 set.
+    over: Vec<Vec<(ID3D12Resource, DXGI_FORMAT)>>,
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
@@ -1302,6 +1566,10 @@ struct Presenting {
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     meter: ShownMeter,
+    /// Ring cursor in `Pictures::over` so `queue_shown` never overwrites an
+    /// overlay plane still read by AMD's swap chain `present_callback`.
+    over_write: usize,
+    over_active: usize,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1340,6 +1608,8 @@ impl Presenting {
             failures: 0,
             anchor: None,
             meter: ShownMeter::new(),
+            over_write: 0,
+            over_active: 0,
         })
     }
 
@@ -1455,6 +1725,7 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
+        let active_over = pictures.over.get(self.over_active).map(Vec::as_slice).unwrap_or(&[]);
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, CARD_SHOWN, |list, _| {
@@ -1474,12 +1745,12 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                if !whole || !active_over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
-                    for (plane, viewed) in &pictures.over {
+                    for (plane, viewed) in active_over {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                     }
                 }
@@ -1544,9 +1815,9 @@ impl Presenting {
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+        let slots = if crate::fsrfg::proxy() && !over.is_empty() { 3 } else { 1 };
+        let over_match = |p: &Pictures| p.made_for == key && p.generated.len() == count && p.over_for == over_for && p.over.len() == slots;
+        if let Some(p) = self.pictures.as_ref().filter(|p| over_match(p)) {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -1564,16 +1835,21 @@ impl Presenting {
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
-        let over = over_descs
-            .into_iter()
-            .zip(over)
-            .map(|(mut desc, plane)| {
-                desc.Alignment = 0;
-                desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let mut over_sets = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            let set = over_descs
+                .iter()
+                .zip(over)
+                .map(|(d, plane)| {
+                    let mut desc = *d;
+                    desc.Alignment = 0;
+                    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                    Some((texture(&desc, OVER_REST)?, plane.1))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            over_sets.push(set);
+        }
+        let made = Arc::new(Pictures { kept, generated, over: over_sets, made_for: key, over_for });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
@@ -2033,7 +2309,7 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    *held(&COPIES) = CopyPool::default();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -2111,6 +2387,32 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     plain: bool,
 ) -> bool {
+    if crate::xefg::presents() {
+        // Intel's swap chain generates (`crate::xefg`): one generator at a time.
+        return false;
+    }
+    if queue_shown(host, swap_chain, shown, over, size, window, format, plain) {
+        return true;
+    }
+    if generated_each() != 0 || PACING.load(Relaxed) {
+        let waited = Instant::now();
+        drop(held(&SHOWING));
+        note_wait(2, waited.elapsed());
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_shown(
+    host: &Host,
+    swap_chain: &IDXGISwapChain3,
+    shown: &crate::resource::HostTexture,
+    over: &[Over],
+    size: [u32; 2],
+    window: [u32; 2],
+    format: DXGI_FORMAT,
+    plain: bool,
+) -> bool {
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
     // since its last present, if any, is it (`crate::hudless`). Consumed
@@ -2158,7 +2460,7 @@ pub(crate) fn present(
     if plain {
         return aside(p, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(mut inputs) = inputs else { return aside(p, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2224,6 +2526,13 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    let over_slot = p.over_write % pictures.over.len().max(1);
+    p.over_write = (over_slot + 1) % pictures.over.len().max(1);
+    // Our bare list is not a title submission, so the title's value waits
+    // alone do not put its compute copies before this read.
+    if !single_input_copy() {
+        host.order_frame_generation();
+    }
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2243,7 +2552,7 @@ pub(crate) fn present(
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
+            for ((ours, _), plane) in pictures.over[over_slot].iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
@@ -2370,6 +2679,12 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    if ran {
+        // The title's next compute list may take this pair only after the
+        // generation list's read, not merely after it was recorded here.
+        inputs.lease.native(&p.fence, p.sent);
+        p.over_active = over_slot;
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
@@ -2734,8 +3049,8 @@ pub(crate) fn report(frames: f64) {
     let (presented, title) = (take(&PRESENTED), take(&TITLE_FRAMES));
     tracing::debug!(
         "  frame generation {}: per second {:.1} frames generated by DLSS and {:.1} by FSR, {:.1} presented by \
-         it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \
-         for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
+         it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} not copied with every pair \
+         busy, {:.2} presented as they are for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
          {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
          start {} DLSS features and {} FSR contexts made, {} input copy pairs",
@@ -2748,6 +3063,7 @@ pub(crate) fn report(frames: f64) {
         per_second(presented),
         per_second(title),
         take(&COPIED) / frames,
+        take(&COPIES_BUSY) / frames,
         take(&NO_INPUTS) / frames,
         take(&NO_CAMERA) / frames,
         take(&STEPPED_ASIDE) / frames,
@@ -2769,6 +3085,12 @@ pub(crate) fn report(frames: f64) {
 /// itself what the card gives.
 pub(crate) fn asked_count() -> u32 {
     asked()
+}
+
+/// Every Streamline present moves the pairs' lifetime on, even one without
+/// inputs; otherwise a run of such presents could leave every pair busy.
+pub(crate) fn begin_streamline_present() {
+    STREAMLINE_PRESENT.fetch_add(1, Relaxed);
 }
 
 /// A frame's inputs for Streamline's frame generation: the copies of its
@@ -3012,7 +3334,7 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
         reset: inputs.reset || anew,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
-        keep: Box::new(inputs.copies.clone()),
+        keep: inputs.lease.streamline(STREAMLINE_PRESENT.load(Relaxed)),
     })
 }
 
