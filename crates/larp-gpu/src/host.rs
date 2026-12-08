@@ -759,6 +759,26 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// System memory load percentage (`0..=100`) from `GlobalMemoryStatusEx`.
+pub(crate) fn memory_pressure_pct() -> Option<u32> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some(m.dwMemoryLoad)
+}
+
+/// Whether system memory pressure is at or above 85% (triggers aggressive pool trimming).
+pub(crate) fn high_memory_pressure() -> bool {
+    is_high_memory_pressure(memory_pressure_pct())
+}
+
+const fn is_high_memory_pressure(pct: Option<u32>) -> bool {
+    matches!(pct, Some(p) if p >= 85)
+}
+
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
 /// shadows), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
@@ -840,6 +860,14 @@ mod host_ram_floor_tests {
         assert!(host_ram_ok_for(Some(0), 0));
         assert!(host_ram_ok_for(None, 0));
     }
+
+    #[test]
+    fn high_memory_pressure_triggers_at_85_percent() {
+        assert!(!is_high_memory_pressure(None));
+        assert!(!is_high_memory_pressure(Some(84)));
+        assert!(is_high_memory_pressure(Some(85)));
+        assert!(is_high_memory_pressure(Some(98)));
+    }
 }
 
 /// How many references are held on a host object (its COM count): ours
@@ -876,6 +904,12 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    let high_pressure = high_memory_pressure();
+    crate::allocators::trim_free(if high_pressure { 4 } else { 16 });
+    if high_pressure {
+        crate::mips::flush_kept();
+        crate::descriptor::trim_ownerless(32_768);
+    }
     crate::shadow::let_go_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -6207,6 +6241,48 @@ pub(crate) fn settle_for_fence() {
 /// was given has run when the call returns.
 pub(crate) fn settle_for_suspend() {
     settle_now(WHY_SYNC);
+}
+
+/// Drains all in-flight host GPU work across both graphics and compute queues
+/// and waits for the fences to complete (used before destroying or recreating
+/// upscaler contexts at runtime so old intermediate buffers are idle).
+pub(crate) fn wait_gpu_idle() {
+    settle_now(WHY_SYNC);
+    let Some(host) = host_if_initialized() else {
+        return;
+    };
+    // SAFETY: plain DXGI/D3D12 device status query on live device.
+    if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+        return;
+    }
+    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain Win32 event created for this synchronous drain and closed below.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        return;
+    };
+    for q in 0..host.queues.len() {
+        if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+            break;
+        }
+        let next = submitted[q] + 1;
+        // SAFETY: host queue and its paired fence under `submitted` lock.
+        if unsafe { host.queues[q].Signal(&host.fences[q], next) }.is_ok() {
+            submitted[q] = next;
+            host.signalled[q].store(next, Ordering::Release);
+            // SAFETY: valid fence and local event.
+            unsafe {
+                if host.fences[q].GetCompletedValue() < next
+                    && host.fences[q].SetEventOnCompletion(next, event).is_ok()
+                {
+                    WaitForSingleObject(event, 5_000);
+                }
+            }
+        }
+    }
+    // SAFETY: local event handle owned by this function.
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+    }
 }
 
 /// For tests: marks the line as being landed (a settle then waits), or

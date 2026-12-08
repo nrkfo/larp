@@ -809,13 +809,29 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
 /// A descriptor names the view it was written with for a frame or a few, so
 /// the oldest of a million are long out of use. `LARP_OWNERLESS_VIEWS=<n>`
 /// keeps `n` (0: all, as before).
+/// Trims cached ownerless descriptor entries down to `target` under memory pressure.
+pub(crate) fn trim_ownerless(target: usize) {
+    if target == 0 {
+        return;
+    }
+    if let Ok(mut views) = VIEWS.try_lock() {
+        views.trim_ownerless_to(target);
+    }
+}
+
 fn ownerless_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         std::env::var("LARP_OWNERLESS_VIEWS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1 << 20)
+            .unwrap_or_else(|| {
+                if crate::host::host_if_initialized().is_some_and(|h| h.is_amd()) {
+                    1 << 17
+                } else {
+                    1 << 20
+                }
+            })
     })
 }
 
@@ -853,12 +869,16 @@ impl Views {
         let words = self.entry_made(view);
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
-            while cap != 0 && self.ownerless.len() > cap {
-                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
-                self.free_ownerless(i, generation);
-            }
+            self.trim_ownerless_to(cap);
         }
         words
+    }
+
+    fn trim_ownerless_to(&mut self, cap: usize) {
+        while cap != 0 && self.ownerless.len() > cap {
+            let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+            self.free_ownerless(i, generation);
+        }
     }
 
     /// Frees entry `i` if it still holds the view it had at `generation`

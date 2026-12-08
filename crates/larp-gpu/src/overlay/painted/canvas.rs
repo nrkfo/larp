@@ -33,8 +33,8 @@ impl Face {
     /// The name Windows knows it by, and gives back.
     fn name(self) -> &'static str {
         match self {
-            Face::Plain => "Verdana",
-            Face::Names => "Bahnschrift SemiBold Condensed",
+            Face::Plain => "Segoe UI",
+            Face::Names => "Segoe UI",
         }
     }
 }
