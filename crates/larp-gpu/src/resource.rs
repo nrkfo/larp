@@ -1443,7 +1443,7 @@ fn evented_from_creation(this: This, kind: Creation) {
     }
     let address = r.data() as u64;
     let size = footprint(&r.desc).map_or(0, |f| f.size);
-    let placed: Vec<usize> = PLACED_TEXTURES
+    let placed: Vec<usize> = placed_shard(address)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .range((address, [0; 14])..=(address, [u32::MAX; 14]))
@@ -2209,7 +2209,10 @@ fn shape_of(
 /// How many textures placed in title memory have a resource of ours
 /// (never released), for the memory lines.
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    PLACED_TEXTURES
+        .iter()
+        .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).len() as u64)
+        .sum()
 }
 
 /// The host GPU's copy of a title resource, if it has one: made now if
@@ -3023,7 +3026,7 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
     // Kept for the run ([`PLACED_TEXTURES`]).
-    let placed: Vec<usize> = PLACED_TEXTURES
+    let placed: Vec<usize> = placed_shard(address)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .range((address, [0; 14])..=(address, [u32::MAX; 14]))
@@ -3114,7 +3117,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
             let _ = write!(out, "; object {}", one(o as This));
         }
     }
-    let placed: Vec<usize> = PLACED_TEXTURES
+    let placed: Vec<usize> = placed_shard(address)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .range((address, [0; 14])..=(address, [u32::MAX; 14]))
@@ -3202,8 +3205,15 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
 /// address, made the first time a draw reads one.
 /// The resource is kept for the run (views and lists name its address),
 /// and so is its host texture once made.
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+const PLACED_SHARDS: usize = 16;
+
+static PLACED_TEXTURES: [std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>>; PLACED_SHARDS] =
+    [const { std::sync::Mutex::new(std::collections::BTreeMap::new()) }; PLACED_SHARDS];
+
+#[inline]
+fn placed_shard(address: u64) -> &'static std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> {
+    &PLACED_TEXTURES[((address >> 12) as usize) & (PLACED_SHARDS - 1)]
+}
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -3304,9 +3314,14 @@ fn parse_texture_at_cache(raw: Option<&str>) -> bool {
 fn texture_at_cache_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_texture_at_cache(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
+        let raw = std::env::var("LARP_TEXTURE_AT_CACHE").ok();
+        let on = if raw.is_some() {
+            parse_texture_at_cache(raw.as_deref())
+        } else {
+            crate::host::host_if_initialized().is_some_and(|h| h.is_amd())
+        };
         if on {
-            tracing::info!("resource: LARP_TEXTURE_AT_CACHE=1, per-thread texture_at cache enabled");
+            tracing::info!("resource: per-thread texture_at cache enabled (LARP_TEXTURE_AT_CACHE)");
         }
         on
     })
@@ -3392,7 +3407,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// [`texture_at`] from the shared `PLACED_TEXTURES` table (expects
 /// canonicalized `desc` from [`placed_desc_key`]).
 fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = placed_shard(address).lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }

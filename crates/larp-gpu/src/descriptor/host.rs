@@ -522,10 +522,15 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let default_mode = if crate::host::host_if_initialized().is_some_and(|h| h.is_amd()) {
+            1
+        } else {
+            0
+        };
         let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+            .unwrap_or(default_mode);
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,
@@ -2654,9 +2659,14 @@ fn parse_copy_memo(raw: Option<&str>) -> bool {
 pub(crate) fn copy_memo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_copy_memo(std::env::var("LARP_COPY_MEMO").ok().as_deref());
+        let raw = std::env::var("LARP_COPY_MEMO").ok();
+        let on = if raw.is_some() {
+            parse_copy_memo(raw.as_deref())
+        } else {
+            crate::host::host_if_initialized().is_some_and(|h| h.is_amd())
+        };
         if on {
-            tracing::info!("descriptor: LARP_COPY_MEMO=1, per-list weak shadow copy memo enabled");
+            tracing::info!("descriptor: per-list weak shadow copy memo enabled (LARP_COPY_MEMO)");
         }
         on
     })
