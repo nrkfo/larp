@@ -38,7 +38,10 @@
     "look.default.title_name": "Varsayılan (Oyun)",
     "look.display.borderless": "Tam ekran",
     "look.display.windowed": "Pencere",
+    "look.fg.restart_tag": "restart",
     "look.fg_backend.larp": "larp (kendi ritmi)",
+    "look.fg_backend.xefg": "Intel XeSS (own pacing)",
+    "look.fg_backend.xefg_note": "Intel XeSS presents and paces its own frames: this row applies to the other frame generators.",
     "look.foot.back": "Geri",
     "look.foot.new": "Yeni menü",
     "look.foot.reset_all": "Tümünü sıfırla",
@@ -209,6 +212,7 @@
     "menu.choice.ultra": "ultra",
     "menu.choice.ultra_performance": "ultra performans",
     "menu.choice.ultra_quality": "ultra kalite",
+    "menu.choice.xefg": "Intel XeSS (XeFG)",
     "menu.default.dlss_or_fsr": "Destekleniyorsa DLSS, yoksa FSR",
     "menu.effect.env": "Ortamda {0}={1} ile sabitlendi; dosyadaki değer kullanılmaz.",
     "menu.effect.now": "Hemen etkili olur.",
@@ -396,6 +400,7 @@
     "setting.start_reason.no_update_hook": "ayar yöneticisi güncelleme koşulu hook'u yok",
     "setting.start_reason.no_upscaler_or_reset": "DLSS ve FSR yok veya kare sıfırlama hook'u yok",
     "setting.start_reason.resolution": "oyun penceresini ve arka tamponlarını başlangıçta bir kez bu boyutta oluşturur",
+    "setting.start_reason.xefg": "Intel XeSS makes the swap chain at the start",
     "setting.subsurface_scatter_quality.about": "Yüzey altı saçılım kalitesi (cilt vb.).",
     "setting.subsurface_scatter_quality.label": "Yüzey altı saçılım",
     "setting.sync_interval.about": "Kare başına ekran yenileme sayısı; yalnızca FPS sınırı 0 iken çalışır.",
@@ -514,6 +519,8 @@
     "status.fg_mvfg_active": "MVFG her kare için {0} kare üretiyor ({1}x).",
     "status.fg_needs_upscaler": "Katman ölçekleyicisi (DLSS veya FSR) açık olmalı.",
     "status.fg_next_present": "{0}: sonraki sunumda etkinleşecek.",
+    "status.fg_now_next": "Now: {0}. After a restart: {1}.",
+    "status.fg_off_until_restart": "off until the restart",
     "status.fsr_answers": "FSR etkin.",
     "status.fsr_version_answers": "FSR {0} etkin.",
     "status.not_readied": "hazır değil",
@@ -530,6 +537,10 @@
     "status.taken_next_start": "Sonraki başlatmada uygulanır.",
     "status.texture_drop_inactive": "etkin değil: bu sürümde oyunun doku seviye seçimi devralınmadı",
     "status.upscaler_missing": "{0} kullanılamıyor: {1}.",
-    "status.waits_frame_reset": "Oyunun kare sıfırlaması bekleniyor."
+    "status.waits_frame_reset": "Oyunun kare sıfırlaması bekleniyor.",
+    "status.xefg_active": "Intel XeSS {0} generates at {1}x.",
+    "status.xefg_failed": "Intel XeSS frame generation could not start: {0}.",
+    "status.xefg_most": "Intel XeSS runs at most {0}x here.",
+    "status.xefg_waiting": "Intel XeSS frame generation is on, waiting for the upscaler's frames."
   }
 }

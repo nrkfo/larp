@@ -40,7 +40,10 @@
     "look.default.title_name": "По умолчанию (Игра)",
     "look.display.borderless": "На весь экран",
     "look.display.windowed": "В окне",
+    "look.fg.restart_tag": "restart",
     "look.fg_backend.larp": "larp (свой pacing)",
+    "look.fg_backend.xefg": "Intel XeSS (own pacing)",
+    "look.fg_backend.xefg_note": "Intel XeSS presents and paces its own frames: this row applies to the other frame generators.",
     "look.foot.back": "Назад",
     "look.foot.new": "Новое меню",
     "look.foot.reset_all": "Сбросить всё",
@@ -211,6 +214,7 @@
     "menu.choice.ultra": "ультра",
     "menu.choice.ultra_performance": "ультра произв.",
     "menu.choice.ultra_quality": "ультра кач.",
+    "menu.choice.xefg": "Intel XeSS (XeFG)",
     "menu.default.dlss_or_fsr": "DLSS на NVIDIA, иначе FSR",
     "menu.effect.env": "Задано переменной {0}={1}; значение из файла не используется.",
     "menu.effect.now": "Применяется сразу.",
@@ -398,6 +402,7 @@
     "setting.start_reason.no_update_hook": "нет хука обновления менеджера настроек",
     "setting.start_reason.no_upscaler_or_reset": "нет DLSS/FSR или нет хука сброса кадра",
     "setting.start_reason.resolution": "игра создаёт окно и буферы этого размера 1 раз при запуске",
+    "setting.start_reason.xefg": "Intel XeSS makes the swap chain at the start",
     "setting.subsurface_scatter_quality.about": "Качество подповерхностного рассеивания (кожа и др.).",
     "setting.subsurface_scatter_quality.label": "Рассеивание кожи (SSS)",
     "setting.sync_interval.about": "Интервал вертикальной синхронизации; ограничивает FPS только при лимите FPS = 0.",
@@ -516,6 +521,8 @@
     "status.fg_mvfg_active": "MVFG генерирует {0} кадр. на каждый кадр ({1}x).",
     "status.fg_needs_upscaler": "Требуется включённый апскейлер слоя (DLSS, FSR или DittoSR).",
     "status.fg_next_present": "{0}: применится на следующем кадре.",
+    "status.fg_now_next": "Now: {0}. After a restart: {1}.",
+    "status.fg_off_until_restart": "off until the restart",
     "status.fsr_answers": "FSR активен.",
     "status.fsr_version_answers": "FSR {0} активен.",
     "status.not_readied": "не готово",
@@ -532,6 +539,10 @@
     "status.taken_next_start": "Применится при следующем запуске.",
     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",
     "status.upscaler_missing": "{0} не найден: {1}.",
-    "status.waits_frame_reset": "Ожидает сброса кадра игрой."
+    "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
+    "status.xefg_active": "Intel XeSS {0} generates at {1}x.",
+    "status.xefg_failed": "Intel XeSS frame generation could not start: {0}.",
+    "status.xefg_most": "Intel XeSS runs at most {0}x here.",
+    "status.xefg_waiting": "Intel XeSS frame generation is on, waiting for the upscaler's frames."
   }
 }

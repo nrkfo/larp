@@ -19,6 +19,7 @@
 //! (`larp_game::settings::When::Reset`).
 
 mod extra;
+mod fg;
 mod file;
 mod look;
 mod menu;
@@ -59,9 +60,17 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// The variable that fixes it: the option's own, or another that sets
+    /// it too (`LARP_XESS_FG`, [`fg::xess_env`]).
+    env_var: Option<&'static str>,
 }
 
 impl Opt {
+    /// The variable that fixes the option, if one does.
+    fn fixed_by(&self) -> Option<&'static str> {
+        self.env.as_ref().and(self.env_var.or(self.def.env))
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -281,6 +290,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(fg::XESS),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -312,9 +322,6 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::XessFrameGeneration => parse(s, text.trim())
-            .flatten()
-            .map(|i| s.choices[i].value),
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
         Target::OutputSize { .. } => {
             let key = output_size_alias(&text);
@@ -383,9 +390,8 @@ fn ours(target: Target, value: Option<f64>) {
             _ => Mode::On,
         }),
         Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
-        Target::FrameGeneration => {
-            larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
-        }
+        // Both together, as one choice (`fg::apply`).
+        Target::FrameGeneration | Target::FrameGenerator => {}
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
@@ -395,8 +401,6 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrPeakNits => larp_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
-        Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
-        Target::XessFrameGeneration => larp_gpu::xefg::ask_at_start(value.unwrap_or(0.0) as u32),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -422,6 +426,9 @@ fn ours(target: Target, value: Option<f64>) {
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    if target == Target::FrameGenerator && text == "xess" {
+        return larp_core::i18n::text("menu.choice.xefg").to_owned();
     }
     let key = match text {
         "off" => Some("menu.choice.off"),
@@ -452,13 +459,11 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::AntiLag2 => larp_gpu::antilag::status(),
-        Target::FrameGeneration => larp_gpu::dlssfg::status(),
-        Target::XessFrameGeneration => larp_gpu::xefg::menu_status(),
+        Target::FrameGeneration | Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
-        Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::CrowdDensity | Target::TrafficDensity => crate::population::status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
@@ -474,6 +479,21 @@ fn ours_status(target: Target) -> String {
         | Target::DrawScale
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
+    }
+}
+
+/// When a change of option `o` to `pick` takes effect in this run: the
+/// option's own rule, but for the frame generation rows, whose depends on
+/// both and on Intel's swap chain ([`fg::when`]).
+fn when_of(s: &State, o: usize, pick: Pick) -> When {
+    fg::when(s, o, pick).unwrap_or_else(|| s.opts[o].when(s.live))
+}
+
+/// How option `o` stands, for the menu's status line.
+fn status_of(s: &State, o: usize) -> String {
+    match s.opts[o].def.target {
+        Target::FrameGeneration | Target::FrameGenerator => fg::status(s),
+        t => ours_status(t),
     }
 }
 
@@ -697,16 +717,20 @@ pub fn load(path: PathBuf) {
             );
         }
     }
-    let file = file::File::parse(&text);
+    let mut file = file::File::parse(&text);
+    // XeSS frame generation's own row of older files, now a frame generator.
+    if let Some(moved) = file.migrate_xess_fg() {
+        let saved = match save(&path, &file.text()) {
+            Ok(()) => "written".to_owned(),
+            Err(e) => format!("not written ({e}), read as moved"),
+        };
+        println!("settings       {}: {moved}; {saved}", path.display());
+    }
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
-        .map(|def| Opt {
-            def,
-            wanted: None,
-            running: None,
-            queued: None,
-            title: None,
-            env: env(def),
+        .map(|def| {
+            let env = env(def);
+            Opt { def, wanted: None, running: None, queued: None, title: None, env_var: env.as_ref().and(def.env), env }
         })
         .collect();
     for line in file.strays() {
@@ -741,6 +765,7 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    fg::xess_env(&mut opts, std::env::var(fg::XESS_VAR).ok().as_deref());
     for o in &mut opts {
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
@@ -757,7 +782,7 @@ pub fn load(path: PathBuf) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.fixed_by().unwrap_or_default()))
         })
         .collect();
     println!(
@@ -791,7 +816,7 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
-    *state() = Some(State {
+    let s = State {
         path,
         file,
         opts,
@@ -799,7 +824,12 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
-    });
+    };
+    fg::apply(&s, true);
+    if let Some(start) = fg::at_start(&s) {
+        tracing::info!(generator = ?start.generator, generated_each = start.count, "settings: frame generation at the start");
+    }
+    *state() = Some(s);
     larp_gpu::on_alt_enter(alt_enter_switched);
     #[cfg(windows)]
     {
@@ -1044,7 +1074,6 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::XessFrameGeneration
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -1102,7 +1131,6 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::XessFrameGeneration
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -1492,6 +1520,7 @@ mod tests {
                     queued: None,
                     title: None,
                     env: None,
+                    env_var: None,
                 }],
                 menu: menu::Menu::default(),
                 manager: None,
@@ -1526,16 +1555,22 @@ mod tests {
     }
 
     #[test]
-    fn xess_frame_generation_uses_multipliers_and_requires_a_restart() {
-        let s = SETTINGS.iter().find(|s| s.key == "xess_fg").expect("the XeSS FG option");
-        assert!(matches!(s.when, larp_game::settings::When::Start(_)));
-        assert_eq!(s.env, Some("LARP_XESS_FG"));
-        assert_eq!(s.target.layer_default(), Some("off"));
-        for (text, multiplier) in [("off", 0.0), ("2", 2.0), ("2X", 2.0), ("3x", 3.0), ("4x", 4.0)] {
-            let i = parse(s, text).flatten().expect("a supported multiplier");
-            assert_eq!(s.choices[i].value, multiplier);
+    fn xess_is_a_frame_generator_and_no_row_of_its_own() {
+        assert!(SETTINGS.iter().all(|s| s.key != "xess_fg"));
+        let s = SETTINGS.iter().find(|s| s.key == "frame_generator").expect("the frame generator option");
+        assert_eq!(parse(s, "xess").flatten().map(|i| s.choices[i].value), Some(super::fg::XESS));
+        assert_eq!(parse(s, "XeSS").flatten().map(|i| s.choices[i].text), Some("xess"));
+        // The variable takes it by name or by number.
+        let var = "LARP_TEST_XEFG_FRAME_GENERATOR";
+        let def = Setting { env: Some(var), ..*s };
+        for value in ["xess", "5"] {
+            // SAFETY: only this test reads or writes this variable.
+            unsafe { std::env::set_var(var, value) };
+            let got = env(&def);
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(var) };
+            assert_eq!(got.map(|g| g.1), Some(super::fg::XESS), "{value}");
         }
-        assert_eq!(parse(s, "5x"), None);
     }
 
     /// `upscaler_mode` read from a variable of its own, so no other test

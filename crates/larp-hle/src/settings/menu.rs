@@ -616,10 +616,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 && !special(o) {
-        if active_xefg_value(s.opts[o].def.target).is_some() {
-            return;
-        }
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+        match s.opts[o].fixed_by() {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
@@ -886,8 +883,19 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
+    let when = super::when_of(s, o, to);
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    let when = match when {
+        // The frame generation rows: what runs now, given at once (a switch
+        // to or from Intel XeSS leaves frame generation off until the restart).
+        w if matches!(def.target, Target::FrameGeneration | Target::FrameGenerator) => {
+            opt.running = to;
+            super::fg::apply(s, false);
+            match w {
+                When::Start(why) => format!("at the next start ({why}); {}", super::fg::status(s)),
+                _ => "at once, by the layer".to_owned(),
+            }
+        }
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -914,7 +922,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
         was,
-        opt.text(to)
+        s.opts[o].text(to)
     );
 }
 
@@ -992,40 +1000,12 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
-pub(super) fn active_xefg_value(target: Target) -> Option<String> {
-    xefg_row_value(target, larp_gpu::xefg::swap_chain_multiplier())
-}
-
-fn xefg_row_value(target: Target, multiplier: Option<u32>) -> Option<String> {
-    let multiplier = multiplier?;
-    match target {
-        Target::FrameGenerator => Some("Intel XeSS (XeFG)".to_owned()),
-        Target::FrameGeneration => Some(format!("{multiplier}x")),
-        _ => None,
-    }
-}
-
-#[test]
-fn xefg_owns_only_the_current_backend_and_multiplier_rows() {
-    assert_eq!(xefg_row_value(Target::FrameGenerator, Some(2)).as_deref(), Some("Intel XeSS (XeFG)"));
-    assert_eq!(xefg_row_value(Target::FrameGeneration, Some(2)).as_deref(), Some("2x"));
-    assert_eq!(xefg_row_value(Target::XessFrameGeneration, Some(2)), None);
-    assert_eq!(xefg_row_value(Target::FrameGenerator, None), None);
-    assert_eq!(xefg_row_value(Target::FrameGeneration, None), None);
-}
-
 pub(super) fn setting_label(def: &larp_game::settings::Setting) -> &str {
-    if def.target == Target::XessFrameGeneration && larp_gpu::xefg::swap_chain_multiplier().is_some() {
-        return "XeSS FG after restart";
-    }
     let key = format!("setting.{}.label", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.label)
 }
 
 pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
-    if active_xefg_value(def.target).is_some() {
-        return "Intel XeSS owns frame generation for this run. Change XeSS FG after restart to Off and restart to use the other frame generation settings.";
-    }
     let key = format!("setting.{}.about", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
@@ -1319,12 +1299,8 @@ fn show_classic(s: &State) {
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
-        match (active_xefg_value(opt.def.target), &opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some(value), _, _) => {
-                spans.push(span(VALUE_AT, value, Tone::Value));
-                spans.push(span(WHEN_AT, "this run", Tone::Now));
-            }
-            (None, Some((text, _)), _) => {
+        match (&opt.env, s.menu.edit.filter(|_| selected)) {
+            (Some((text, _)), _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
                 spans.push(span(
                     WHEN_AT,
@@ -1332,18 +1308,18 @@ fn show_classic(s: &State) {
                     Tone::Fixed,
                 ));
             }
-            (None, None, Some(e)) => {
-                spans.push(span(
-                    VALUE_AT,
-                    format!("< {} >", opt.display_text(pick(e))),
-                    Tone::Value,
-                ));
-                let (w, t) = when_text(opt.when(s.live));
+            (None, Some(e)) => {
+                // What this value would do, before it is taken: a switch to or
+                // from Intel XeSS says "next start" here.
+                let text = super::fg::count_text(s, o, pick(e), opt.display_text(pick(e)));
+                spans.push(span(VALUE_AT, format!("< {text} >"), Tone::Value));
+                let (w, t) = when_text(super::when_of(s, o, pick(e)));
                 spans.push(span(WHEN_AT, w, t));
             }
-            (None, None, None) => {
-                spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
-                let (w, t) = when_text(opt.when(s.live));
+            (None, None) => {
+                let text = super::fg::count_text(s, o, opt.wanted, opt.display_text(opt.wanted));
+                spans.push(span(VALUE_AT, text, Tone::Value));
+                let (w, t) = when_text(super::when_of(s, o, opt.wanted));
                 spans.push(span(WHEN_AT, w, t));
             }
         }
@@ -1362,7 +1338,8 @@ fn show_classic(s: &State) {
     }
     rows.push(rule());
     let special_row = list.get(at).copied().filter(|&o| special(o));
-    let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
+    let selected_at = list.get(at).copied().filter(|&o| !special(o));
+    let selected = selected_at.map(|o| &s.opts[o]);
     let mut about = match (selected, special_row) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
@@ -1374,27 +1351,25 @@ fn show_classic(s: &State) {
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
-    let (effect, effect_tone, state_line) = match selected {
-        Some(o) if active_xefg_value(o.def.target).is_some() => (
-            String::new(), Tone::Now, larp_gpu::xefg::menu_status(),
-        ),
-        Some(o) => match (&o.env, o.def.env) {
+    let (effect, effect_tone, state_line) = match selected_at.zip(selected) {
+        Some((at, o)) => match (&o.env, o.fixed_by()) {
             (Some((text, _)), Some(var)) => (
                 larp_core::i18n::format("menu.effect.env", &[&var, text]),
                 Tone::Fixed,
-                String::new(),
+                super::fg::when(s, at, o.wanted).map(|_| super::status_of(s, at)).unwrap_or_default(),
             ),
             _ => {
-                let when = o.when(s.live);
+                let when = super::when_of(s, at, o.wanted);
+                let fg_row = super::fg::when(s, at, o.wanted).is_some();
                 let tone = if matches!(when, When::Now | When::Reset) {
                     Tone::Now
                 } else {
                     Tone::Later
                 };
-                let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
+                let running = if !fg_row && o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
                     larp_core::i18n::format("menu.status.this_run", &[&o.display_text(o.running)])
                 } else {
-                    super::ours_status(o.def.target)
+                    super::status_of(s, at)
                 };
                 (file::when_localized(when), tone, running)
             }

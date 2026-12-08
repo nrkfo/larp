@@ -121,7 +121,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "xess_fg", "+fg_backend"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
             ("look.section.latency", &["reflex", "antilag2"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
@@ -244,16 +244,14 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() && menu::active_xefg_value(s.opts[o].def.target).is_none() => {
-            Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted)))
-        }
+        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
         }
-        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
+        Item::Start(i) if !super::extra::fixed(i) && !xess_paces(s, i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
@@ -417,6 +415,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
             }
+            Some(&Item::Start(i)) if xess_paces(s, i) => {
+                s.menu.note = Some(t("look.fg_backend.xefg_note").to_owned());
+            }
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
@@ -448,8 +449,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::set_keyboard_driving(s, to != 0);
                 }
             }
-            Some(&Item::Opt(o)) if menu::active_xefg_value(s.opts[o].def.target).is_some() => {}
-            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+            Some(&Item::Opt(o)) => match s.opts[o].fixed_by() {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
@@ -639,6 +639,18 @@ fn view(s: &State) -> View {
                         pending,
                     }
                 }
+                Item::Start(i) if xess_paces(s, i) => {
+                    let o = &super::extra::STARTS[i];
+                    let value = t("look.fg_backend.xefg").to_owned();
+                    Line::Row {
+                        label: t(&format!("look.start.{}.label", o.key)).to_owned(),
+                        values: vec![value.clone()],
+                        value,
+                        control: Control::Choice,
+                        dim: true,
+                        pending: false,
+                    }
+                }
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::current(s, i);
@@ -679,16 +691,8 @@ fn view(s: &State) -> View {
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
-                    match (menu::active_xefg_value(opt.def.target), &opt.env) {
-                        (Some(value), _) => Line::Row {
-                            label,
-                            values: vec![value.clone()],
-                            value,
-                            control: Control::Choice,
-                            dim: true,
-                            pending: false,
-                        },
-                        (None, Some((text, _))) => Line::Row {
+                    match &opt.env {
+                        Some((text, _)) => Line::Row {
                             label,
                             value: text.clone(),
                             values: vec![text.clone()],
@@ -696,7 +700,7 @@ fn view(s: &State) -> View {
                             dim: true,
                             pending: false,
                         },
-                        (None, None) => {
+                        None => {
                             let values: Vec<String> = std::iter::once(opt.display_text(None))
                                 .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
                                 .collect();
@@ -705,10 +709,14 @@ fn view(s: &State) -> View {
                                 Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
                                 _ => Control::Choice,
                             };
-                            let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
+                            let pending = if super::fg::when(s, o, opt.wanted).is_some() {
+                                super::fg::pending(s, o)
+                            } else {
+                                opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_))
+                            };
                             pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, o, j.checked_sub(1), v)).collect();
+                            let value = with_size(s, o, opt.wanted, opt.display_text(opt.wanted));
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
                     }
@@ -772,6 +780,15 @@ fn view(s: &State) -> View {
                 notes,
             )
         }
+        Some(&Item::Start(i)) if xess_paces(s, i) => {
+            let o = &super::extra::STARTS[i];
+            (
+                t(&format!("look.start.{}.label", o.key)).to_owned(),
+                t(&format!("look.start.{}.about", o.key)).to_owned(),
+                vec![(t("look.fg_backend.xefg").to_owned(), true)],
+                vec![t("look.fg_backend.xefg_note").to_owned()],
+            )
+        }
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
@@ -820,15 +837,6 @@ fn view(s: &State) -> View {
                 notes,
             )
         }
-        Some(&Item::Opt(o)) if menu::active_xefg_value(s.opts[o].def.target).is_some() => {
-            let def = s.opts[o].def;
-            (
-                menu::setting_label(def).to_owned(),
-                menu::setting_about(def).to_owned(),
-                Vec::new(),
-                vec![larp_gpu::xefg::menu_status()],
-            )
-        }
         Some(&Item::Opt(o)) => {
             let opt = &s.opts[o];
             // The default named for whose it is: the game's or the layer's.
@@ -842,8 +850,15 @@ fn view(s: &State) -> View {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            // A value that would take a restart (a switch to or from Intel XeSS) says so before it is taken.
+            let restart_tag = |pick: super::Pick, text: String| match super::fg::when(s, o, pick) {
+                Some(When::Start(_)) if opt.env.is_none() => format!("{text} · {}", t("look.fg.restart_tag")),
+                _ => text,
+            };
+            let mut options = vec![(restart_tag(None, with_size(s, o, None, default_text)), opt.wanted.is_none())];
+            options.extend((0..opt.def.choices.len()).map(|i| {
+                (restart_tag(Some(i), with_size(s, o, Some(i), opt.display_text(Some(i)))), opt.wanted == Some(i))
+            }));
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
@@ -852,15 +867,21 @@ fn view(s: &State) -> View {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
                 }
             }
-            match (&opt.env, opt.def.env) {
-                (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
+            let fg_row = super::fg::when(s, o, opt.wanted).is_some();
+            match (&opt.env, opt.fixed_by()) {
+                (Some((text, _)), Some(var)) => {
+                    notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text]));
+                    if fg_row {
+                        notes.push(format!("\t{}", super::status_of(s, o)));
+                    }
+                }
                 _ => {
-                    let when = opt.when(s.live);
+                    let when = super::when_of(s, o, opt.wanted);
                     let soon = matches!(when, When::Now | When::Reset);
-                    let running = if opt.wanted != opt.running && !soon {
+                    let running = if !fg_row && opt.wanted != opt.running && !soon {
                         larp_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
                     } else {
-                        super::ours_status(opt.def.target)
+                        super::status_of(s, o)
                     };
                     // A line after a tab: plain help under the pink note, in white.
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
@@ -955,9 +976,18 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
     }
 }
 
+/// The pacing row (`fg_backend`) while Intel XeSS is the frame generator
+/// chosen: XeSS paces its own frames, so neither value would do anything.
+fn xess_paces(s: &State, i: usize) -> bool {
+    super::extra::STARTS[i].key == "fg_backend" && super::fg::xess_chosen(s)
+}
+
 /// The render size of a value of the render scale or of the upscaler's mode,
-/// after its name: "2/3 · 1280 × 720".
-fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> String {
+/// after its name: "2/3 · 1280 × 720"; a frame generation multiplier XeSS
+/// runs lower, with what it runs ("3x · XeSS 2x").
+fn with_size(s: &State, o: usize, pick: Option<usize>, text: String) -> String {
+    let opt = &s.opts[o];
+    let text = super::fg::count_text(s, o, pick, text);
     let (w, h) = output_size(s);
     let size = match opt.def.key {
         "scaling_mode" => {

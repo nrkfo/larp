@@ -40,7 +40,10 @@
     "look.default.title_name": "預設（遊戲）",
     "look.display.borderless": "全螢幕",
     "look.display.windowed": "視窗",
+    "look.fg.restart_tag": "restart",
     "look.fg_backend.larp": "larp（自帶節奏）",
+    "look.fg_backend.xefg": "Intel XeSS (own pacing)",
+    "look.fg_backend.xefg_note": "Intel XeSS presents and paces its own frames: this row applies to the other frame generators.",
     "look.foot.back": "返回",
     "look.foot.new": "新選單",
     "look.foot.reset_all": "全部重設",
@@ -211,6 +214,7 @@
     "menu.choice.ultra": "超高",
     "menu.choice.ultra_performance": "超級效能",
     "menu.choice.ultra_quality": "超高畫質",
+    "menu.choice.xefg": "Intel XeSS (XeFG)",
     "menu.default.dlss_or_fsr": "支援則用 DLSS，否則用 FSR",
     "menu.effect.env": "由環境變數 {0}={1} 固定，設定檔中的值不會生效。",
     "menu.effect.now": "立即生效。",
@@ -398,6 +402,7 @@
     "setting.start_reason.no_update_hook": "未掛鉤設定管理員的更新條件",
     "setting.start_reason.no_upscaler_or_reset": "DLSS 和 FSR 皆不可用，或未掛鉤遊戲幀重置",
     "setting.start_reason.resolution": "遊戲僅在啟動時依此尺寸建立視窗與後台緩衝區",
+    "setting.start_reason.xefg": "Intel XeSS makes the swap chain at the start",
     "setting.subsurface_scatter_quality.about": "次表面散射品質（皮膚等材質）。",
     "setting.subsurface_scatter_quality.label": "次表面散射",
     "setting.sync_interval.about": "每幀等待螢幕更新的次數；僅在幀率上限為 0 時生效。",
@@ -516,6 +521,8 @@
     "status.fg_mvfg_active": "MVFG 正在為每幀生成 {0} 幀（{1}x）。",
     "status.fg_needs_upscaler": "需要開啟相容層超分（DLSS 或 FSR）。",
     "status.fg_next_present": "{0}：將在遊戲下一幀生效。",
+    "status.fg_now_next": "Now: {0}. After a restart: {1}.",
+    "status.fg_off_until_restart": "off until the restart",
     "status.fsr_answers": "FSR 運作中。",
     "status.fsr_version_answers": "FSR {0} 運作中。",
     "status.not_readied": "尚未就緒",
@@ -532,6 +539,10 @@
     "status.taken_next_start": "將在下次啟動時生效。",
     "status.texture_drop_inactive": "未生效：目前版本未接管遊戲的紋理分級選擇",
     "status.upscaler_missing": "{0} 不可用：{1}。",
-    "status.waits_frame_reset": "等待遊戲幀重置。"
+    "status.waits_frame_reset": "等待遊戲幀重置。",
+    "status.xefg_active": "Intel XeSS {0} generates at {1}x.",
+    "status.xefg_failed": "Intel XeSS frame generation could not start: {0}.",
+    "status.xefg_most": "Intel XeSS runs at most {0}x here.",
+    "status.xefg_waiting": "Intel XeSS frame generation is on, waiting for the upscaler's frames."
   }
 }

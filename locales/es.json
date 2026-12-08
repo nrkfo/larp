@@ -39,7 +39,10 @@
     "look.default.title_name": "Por defecto (Juego)",
     "look.display.borderless": "Pantalla completa",
     "look.display.windowed": "Ventana",
+    "look.fg.restart_tag": "restart",
     "look.fg_backend.larp": "larp (reparto propio)",
+    "look.fg_backend.xefg": "Intel XeSS (own pacing)",
+    "look.fg_backend.xefg_note": "Intel XeSS presents and paces its own frames: this row applies to the other frame generators.",
     "look.foot.back": "Volver",
     "look.foot.new": "Menú nuevo",
     "look.foot.reset_all": "Restablecer todo",
@@ -210,6 +213,7 @@
     "menu.choice.ultra": "ultra",
     "menu.choice.ultra_performance": "rendimiento ultra",
     "menu.choice.ultra_quality": "ultra calidad",
+    "menu.choice.xefg": "Intel XeSS (XeFG)",
     "menu.default.dlss_or_fsr": "DLSS si hay",
     "menu.effect.env": "Fijado por {0}={1} en el entorno; no se usa el valor del archivo.",
     "menu.effect.now": "Se aplica al momento.",
@@ -397,6 +401,7 @@
     "setting.start_reason.no_update_hook": "sin enganche de la condición de actualización del gestor de ajustes",
     "setting.start_reason.no_upscaler_or_reset": "no hay DLSS ni FSR, o no hay enganche del reinicio de fotograma del juego",
     "setting.start_reason.resolution": "el juego crea su ventana y búferes a este tamaño una vez, al iniciar",
+    "setting.start_reason.xefg": "Intel XeSS makes the swap chain at the start",
     "setting.subsurface_scatter_quality.about": "Calidad de la dispersión subsuperficial (piel y similares).",
     "setting.subsurface_scatter_quality.label": "Dispersión subsuperficial",
     "setting.sync_interval.about": "Refrescos de pantalla por fotograma; fija la tasa solo con el límite de fotogramas en 0.",
@@ -515,6 +520,8 @@
     "status.fg_mvfg_active": "MVFG genera {0} por cada frame ({1}×).",
     "status.fg_needs_upscaler": "Activa DLSS, FSR o DittoSR como escalador para generar fotogramas.",
     "status.fg_next_present": "{0}: se aplica en la próxima presentación del juego.",
+    "status.fg_now_next": "Now: {0}. After a restart: {1}.",
+    "status.fg_off_until_restart": "off until the restart",
     "status.fsr_answers": "FSR responde.",
     "status.fsr_version_answers": "FSR {0} responde.",
     "status.not_readied": "no preparado",
@@ -531,6 +538,10 @@
     "status.taken_next_start": "Se aplica en el próximo inicio.",
     "status.texture_drop_inactive": "sin efecto: la elección de banda del juego no es la de la capa en esta versión",
     "status.upscaler_missing": "{0} no está: {1}.",
-    "status.waits_frame_reset": "Espera al reinicio de fotograma del juego."
+    "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",
+    "status.xefg_active": "Intel XeSS {0} generates at {1}x.",
+    "status.xefg_failed": "Intel XeSS frame generation could not start: {0}.",
+    "status.xefg_most": "Intel XeSS runs at most {0}x here.",
+    "status.xefg_waiting": "Intel XeSS frame generation is on, waiting for the upscaler's frames."
   }
 }

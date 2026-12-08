@@ -41,7 +41,10 @@
     "look.default.title_name": "Standard (Spiel)",
     "look.display.borderless": "Vollbild",
     "look.display.windowed": "Fenster",
+    "look.fg.restart_tag": "restart",
     "look.fg_backend.larp": "larp (eigener Takt)",
+    "look.fg_backend.xefg": "Intel XeSS (own pacing)",
+    "look.fg_backend.xefg_note": "Intel XeSS presents and paces its own frames: this row applies to the other frame generators.",
     "look.foot.back": "Zurück",
     "look.foot.new": "Neues Menü",
     "look.foot.reset_all": "Alles zurücksetzen",
@@ -212,6 +215,7 @@
     "menu.choice.ultra": "Ultra",
     "menu.choice.ultra_performance": "Ultra-Leistung",
     "menu.choice.ultra_quality": "Ultra Qualität",
+    "menu.choice.xefg": "Intel XeSS (XeFG)",
     "menu.default.dlss_or_fsr": "DLSS falls unterstützt, sonst FSR",
     "menu.effect.env": "Durch {0}={1} in der Umgebung festgelegt; der Dateiwert wird ignoriert.",
     "menu.effect.now": "Wirkt sofort.",
@@ -399,6 +403,7 @@
     "setting.start_reason.no_update_hook": "kein Hook für die Update-Bedingung des Einstellungs-Managers",
     "setting.start_reason.no_upscaler_or_reset": "weder DLSS noch FSR aktiv, oder kein Hook für den Frame-Reset",
     "setting.start_reason.resolution": "der Titel erstellt Fenster und Backbuffer einmalig beim Start in dieser Größe",
+    "setting.start_reason.xefg": "Intel XeSS makes the swap chain at the start",
     "setting.subsurface_scatter_quality.about": "Qualität der Subsurface Scattering (Haut usw.).",
     "setting.subsurface_scatter_quality.label": "Subsurface Scattering",
     "setting.sync_interval.about": "Bildschirm-Refreshes pro Frame; wirkt nur bei FPS-Limit 0.",
@@ -517,6 +522,8 @@
     "status.fg_mvfg_active": "MVFG erzeugt {0} pro Frame ({1}x).",
     "status.fg_needs_upscaler": "Benötigt den Layer-Upscaler (DLSS oder FSR).",
     "status.fg_next_present": "{0}: wird beim nächsten Present aktiv.",
+    "status.fg_now_next": "Now: {0}. After a restart: {1}.",
+    "status.fg_off_until_restart": "off until the restart",
     "status.fsr_answers": "FSR aktiv.",
     "status.fsr_version_answers": "FSR {0} aktiv.",
     "status.not_readied": "nicht bereit",
@@ -533,6 +540,10 @@
     "status.taken_next_start": "Wird beim nächsten Start übernommen.",
     "status.texture_drop_inactive": "nicht aktiv: Stufenwahl des Titels in diesem Build nicht ersetzt",
     "status.upscaler_missing": "{0} nicht verfügbar: {1}.",
-    "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels."
+    "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels.",
+    "status.xefg_active": "Intel XeSS {0} generates at {1}x.",
+    "status.xefg_failed": "Intel XeSS frame generation could not start: {0}.",
+    "status.xefg_most": "Intel XeSS runs at most {0}x here.",
+    "status.xefg_waiting": "Intel XeSS frame generation is on, waiting for the upscaler's frames."
   }
 }

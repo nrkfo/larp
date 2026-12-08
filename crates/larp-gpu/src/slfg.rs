@@ -77,6 +77,12 @@ macro_rules! once {
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        if crate::xefg::on() {
+            // Intel XeSS frame generation makes the swap chain itself and paces its own frames: Streamline's
+            // device, queue and factory proxies would stand in its way.
+            tracing::info!("frame generation: Intel XeSS asked for, so the Streamline backend is not used");
+            return false;
+        }
         let on = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
         if on {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");

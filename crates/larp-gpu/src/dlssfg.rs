@@ -306,12 +306,8 @@ pub fn ask_generator(which: Option<u32>) {
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
     if crate::xefg::presents() {
-        return match crate::xefg::status() {
-            Some((version, shown)) => {
-                format!("Intel XeSS {version} {shown}x generates. Set XeSS Frame Generation to Off and restart to use this setting.")
-            }
-            None => "Intel XeSS frame generation is waiting for upscaler frames. Set XeSS Frame Generation to Off and restart to use this setting.".to_owned(),
-        };
+        // Intel's swap chain owns frame generation in this run (`crate::xefg`); the settings say how it stands.
+        return String::new();
     }
     let asked = asked();
     if asked == 0 {

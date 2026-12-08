@@ -56,10 +56,9 @@ pub enum Target {
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
-    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
+    /// What generates them: 1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR (`larp_gpu::dlssfg`),
+    /// 5 Intel XeSS (`larp_gpu::xefg`, whose swap chain is made at the start).
     FrameGenerator,
-    /// XeSS frame generation multiplier (0 off, 2 to 4), chosen before creating the swap chain.
-    XessFrameGeneration,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -117,7 +116,6 @@ impl Target {
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
-            Target::XessFrameGeneration => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -146,7 +144,6 @@ impl Target {
             | Target::HdrPeakNits
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::XessFrameGeneration
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -556,7 +553,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        about: "Pictures generated between the title's frames by the frame generator: one to five to each (2x to 6x; FSR and DittoSR make one, Intel XeSS up to three as the card allows). Needs the layer's upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
@@ -566,21 +563,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        about: "What generates the pictures between the title's frames, one at a time: NVIDIA DLSS, AMD FSR, MVFG (the layer's own, any card, up to 6x), DittoSR (its ini's frame_gen=1) or Intel XeSS (xess beside larp.exe, up to 4x as the card allows). A switch to or from Intel XeSS takes a restart; the others switch at once.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xess", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
-    },
-    Setting {
-        key: "xess_fg",
-        page: Page::Picture,
-        label: "XeSS Frame Generation",
-        about: "Use Intel XeSS frame generation instead of the selected frame generator. The GPU and runtime determine the maximum multiplier. Off restores the Frame generator and Frame generation settings.",
-        target: Target::XessFrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 2.0), c("3x", 3.0), c("4x", 4.0)],
-        when: When::Start("XeSS frame generation requires its own swap chain"),
-        env: Some("LARP_XESS_FG"),
     },
     Setting {
         key: "reflex",

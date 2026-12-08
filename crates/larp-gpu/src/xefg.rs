@@ -1,4 +1,5 @@
-//! Intel XeSS frame generation (F10 or `LARP_XESS_FG`, 2x to 4x within what the card offers) from
+//! Intel XeSS frame generation (F10's frame generator `xess`, or `LARP_XESS_FG`; 2x to 4x within what the card
+//! offers) from
 //! Intel's `libxess_fg.dll` and `libxell.dll` in `LARP_XESS_PATH` (or `xess\` beside `larp.exe`). Unlike
 //! [`crate::dlssfg`], whose own pacer shows the frames it generates, XeSS FG is a swap chain: Intel's proxy is made in
 //! place of ours ([`swap_chain`]) and generates and paces the frames itself at each present. It needs Intel's latency
@@ -159,10 +160,50 @@ pub(crate) fn dll_dir() -> Option<PathBuf> {
 
 static ASKED: AtomicU32 = AtomicU32::new(0);
 static SWAP_CHAIN_MULTIPLIER: AtomicU32 = AtomicU32::new(0);
+/// The most frames shown to each of the title's that Intel's swap chain offers on this card (0: not made).
+static MOST: AtomicU32 = AtomicU32::new(0);
+/// Frame generation is switched off while the swap chain stays Intel's (the settings' frame generation off, or a
+/// switch to another generator waiting for the restart).
+static PAUSED: AtomicBool = AtomicBool::new(false);
+/// Why Intel's swap chain was not made, when it was asked for.
+static FAILED: OnceLock<String> = OnceLock::new();
 
-/// The multiplier selected by startup settings, including the legacy environment override.
+/// The most XeSS FG generates: 3 frames to each of the title's (4x).
+pub const MOST_MULTIPLIER: u32 = 4;
+
+/// The multiplier asked for at the start (2 to 4; anything else: off), before the swap chain is made. Only then:
+/// Intel's swap chain is made in place of ours, so a later change takes a restart.
 pub fn ask_at_start(multiplier: u32) {
-    ASKED.store(if (2..=4).contains(&multiplier) { multiplier } else { 0 }, Relaxed);
+    ASKED.store(if multiplier >= 2 { multiplier.min(MOST_MULTIPLIER) } else { 0 }, Relaxed);
+}
+
+/// The multiplier asked for at the start (0: XeSS FG not asked for in this run).
+pub fn asked_at_start() -> u32 {
+    asked()
+}
+
+/// Pauses generation (`true`) or lets it go on, from any thread; taken at the next tagged frame. Intel's swap chain
+/// stays and presents the title's frames as they are.
+pub fn set_paused(paused: bool) {
+    PAUSED.store(paused, Relaxed);
+}
+
+/// The most frames shown to each of the title's that Intel's swap chain offers on this card, once made.
+pub fn most() -> Option<u32> {
+    let most = MOST.load(Relaxed);
+    (most != 0).then_some(most)
+}
+
+/// Why Intel's swap chain was not made although asked for.
+pub fn failed() -> Option<String> {
+    FAILED.get().cloned()
+}
+
+fn fail<T>(why: impl Into<String>) -> Option<T> {
+    let why = why.into();
+    tracing::warn!("XeSS frame generation: {why}; presenting without it");
+    let _ = FAILED.set(why);
+    None
 }
 
 fn asked() -> u32 {
@@ -189,23 +230,15 @@ pub fn swap_chain_multiplier() -> Option<u32> {
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
-/// For the overlay: XeSS FG's version and the multiplier while it generates.
-pub(crate) fn status() -> Option<(String, u32)> {
+/// For the overlay and the settings menu: XeSS FG's version and the multiplier while it generates.
+pub fn status() -> Option<(String, u32)> {
     let each = SHOWN_EACH.load(Relaxed);
     (each > 1).then(|| (VERSION.get().cloned().unwrap_or_default(), each))
 }
 
-/// Status for the XeSS frame generation setting in F10.
-pub fn menu_status() -> String {
-    if let Some((version, shown)) = status() {
-        format!("Intel XeSS {version} is generating at {shown}x.")
-    } else if presents() {
-        "Waiting for frames from the upscaler.".to_owned()
-    } else if on() {
-        "XeSS frame generation was requested. See the startup log if it stays off.".to_owned()
-    } else {
-        String::new()
-    }
+/// Generation is paused ([`set_paused`]).
+pub fn paused() -> bool {
+    PAUSED.load(Relaxed)
 }
 
 fn load() -> Result<Api, String> {
@@ -269,6 +302,7 @@ fn api() -> Option<&'static Api> {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::warn!(why, "XeSS frame generation: not loaded; frames are presented as they are");
+                let _ = FAILED.set(format!("not loaded ({why})"));
             }
             None
         }
@@ -392,8 +426,7 @@ pub(crate) fn swap_chain(
     let mut xell = null_mut();
     // SAFETY: the host device and room for the handle.
     if unsafe { (api.xell_create)(device.as_raw(), &mut xell) } != SUCCESS || xell.is_null() {
-        tracing::warn!("XeSS frame generation: XeLL could not be made; presenting without it");
-        return None;
+        return fail("XeLL could not be made");
     }
     // SAFETY: a made XeLL context. Latency reduction on (`bLowLatencyMode`, bit 0): Intel's swap chain generates
     // nothing while it is off ("Frame generation will be disabled if XeLL is not initialized and enabled",
@@ -402,8 +435,7 @@ pub(crate) fn swap_chain(
     let mut fg = null_mut();
     // SAFETY: as above.
     if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
-        tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
-        return None;
+        return fail("not supported on this device");
     }
     let flags = INIT_INVERTED_DEPTH;
     let params = InitParams {
@@ -434,8 +466,7 @@ pub(crate) fn swap_chain(
         }
     };
     if code != SUCCESS || chain.is_null() {
-        tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
-        return None;
+        return fail(format!("its swap chain could not be made ({code})"));
     }
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
@@ -451,7 +482,9 @@ pub(crate) fn swap_chain(
         "XeSS frame generation: its swap chain presents"
     );
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
-    let swap_chain = unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()?;
+    let Ok(swap_chain) = unsafe { IDXGISwapChain4::from_raw(chain) }.cast() else {
+        return fail("its swap chain is no IDXGISwapChain3");
+    };
     *held() = Some(Running {
         fg,
         xell,
@@ -463,6 +496,7 @@ pub(crate) fn swap_chain(
         meter: Meter::new(),
     });
     SHOWN_EACH.store(0, Relaxed);
+    MOST.store(props.max_supported_interpolations.max(1) + 1, Relaxed);
     SWAP_CHAIN_MULTIPLIER.store(interpolated + 1, Relaxed);
     Some(swap_chain)
 }
@@ -508,6 +542,12 @@ pub(crate) fn tag(
             return None;
         }
     };
+    if paused() {
+        // Frame generation off from the settings: the frame is presented as it is; its input copies go back once
+        // the list has run, as a tagged frame's do.
+        set_enabled(api, r, false);
+        return Some(input.lease);
+    }
     let want = (if input.depth_inverted { INIT_INVERTED_DEPTH } else { 0 })
         | (if input.vectors_jittered { INIT_JITTERED_MV } else { 0 })
         | (if input.vectors_at_output { INIT_HIGH_RES_MV } else { 0 });
