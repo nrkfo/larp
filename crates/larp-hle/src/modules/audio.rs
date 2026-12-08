@@ -203,20 +203,10 @@ fn heap_free(ptr: *mut u8) {
 /// An opt-in `LARP_*` switch: set (`1`, `on`, `true`) means on; unset, `0`,
 /// `off` or `false` means off.
 fn env_switch_on(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        Err(_) => false,
-    }
+    env_switch_on_value(std::env::var(name).ok().as_deref())
 }
 
 /// Whether a `LARP_*` switch, given as the environment would return it, is on.
-#[cfg(test)]
 fn env_switch_on_value(var: Option<&str>) -> bool {
     match var {
         Some(v) => {
