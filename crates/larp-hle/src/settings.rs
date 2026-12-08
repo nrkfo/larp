@@ -312,6 +312,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::XessFrameGeneration => parse(s, text.trim())
+            .flatten()
+            .map(|i| s.choices[i].value),
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
         Target::OutputSize { .. } => {
             let key = output_size_alias(&text);
@@ -393,6 +396,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::XessFrameGeneration => larp_gpu::xefg::ask_at_start(value.unwrap_or(0.0) as u32),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -449,6 +453,7 @@ fn ours_status(target: Target) -> String {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::AntiLag2 => larp_gpu::antilag::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
+        Target::XessFrameGeneration => larp_gpu::xefg::menu_status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
@@ -1039,6 +1044,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::XessFrameGeneration
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -1096,6 +1102,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::XessFrameGeneration
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -1516,6 +1523,19 @@ mod tests {
         assert_eq!(parse(s, "0"), Some(Some(0)));
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
+    }
+
+    #[test]
+    fn xess_frame_generation_uses_multipliers_and_requires_a_restart() {
+        let s = SETTINGS.iter().find(|s| s.key == "xess_fg").expect("the XeSS FG option");
+        assert!(matches!(s.when, When::Start(_)));
+        assert_eq!(s.env, Some("LARP_XESS_FG"));
+        assert_eq!(s.target.layer_default(), Some("off"));
+        for (text, multiplier) in [("off", 0.0), ("2", 2.0), ("2X", 2.0), ("3x", 3.0), ("4x", 4.0)] {
+            let i = parse(s, text).flatten().expect("a supported multiplier");
+            assert_eq!(s.choices[i].value, multiplier);
+        }
+        assert_eq!(parse(s, "5x"), None);
     }
 
     /// `upscaler_mode` read from a variable of its own, so no other test

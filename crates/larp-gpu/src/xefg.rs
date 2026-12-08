@@ -1,4 +1,4 @@
-//! Intel XeSS frame generation (`LARP_XESS_FG=<2..4>`, the multiplier: 2x to 4x, within what the card offers) from
+//! Intel XeSS frame generation (F10 or `LARP_XESS_FG`, 2x to 4x within what the card offers) from
 //! Intel's `libxess_fg.dll` and `libxell.dll` in `LARP_XESS_PATH` (or `xess\` beside `larp.exe`). Unlike
 //! [`crate::dlssfg`], whose own pacer shows the frames it generates, XeSS FG is a swap chain: Intel's proxy is made in
 //! place of ours ([`swap_chain`]) and generates and paces the frames itself at each present. It needs Intel's latency
@@ -157,16 +157,16 @@ pub(crate) fn dll_dir() -> Option<PathBuf> {
     beside.is_dir().then_some(beside)
 }
 
-/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4; anything else: off).
+static ASKED: AtomicU32 = AtomicU32::new(0);
+static PRESENTS: AtomicBool = AtomicBool::new(false);
+
+/// The multiplier selected by startup settings, including the legacy environment override.
+pub fn ask_at_start(multiplier: u32) {
+    ASKED.store(if (2..=4).contains(&multiplier) { multiplier } else { 0 }, Relaxed);
+}
+
 fn asked() -> u32 {
-    static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| {
-        std::env::var("LARP_XESS_FG")
-            .ok()
-            .and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok())
-            .filter(|n| (2..=4).contains(n))
-            .unwrap_or(0)
-    })
+    ASKED.load(Relaxed)
 }
 
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
@@ -176,7 +176,7 @@ pub(crate) fn on() -> bool {
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation).
 pub(crate) fn presents() -> bool {
-    held().is_some()
+    PRESENTS.load(Relaxed)
 }
 
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
@@ -187,6 +187,19 @@ static GENERATED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn status() -> Option<(String, u32)> {
     let each = SHOWN_EACH.load(Relaxed);
     (each > 1).then(|| (VERSION.get().cloned().unwrap_or_default(), each))
+}
+
+/// Status for the XeSS frame generation setting in F10.
+pub fn menu_status() -> String {
+    if let Some((version, shown)) = status() {
+        format!("Intel XeSS {version} is generating at {shown}x.")
+    } else if presents() {
+        "Waiting for frames from the upscaler.".to_owned()
+    } else if on() {
+        "XeSS frame generation was requested. See the startup log if it stays off.".to_owned()
+    } else {
+        String::new()
+    }
 }
 
 fn load() -> Result<Api, String> {
@@ -431,6 +444,8 @@ pub(crate) fn swap_chain(
         multiplier = interpolated + 1,
         "XeSS frame generation: its swap chain presents"
     );
+    // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
+    let swap_chain = unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()?;
     *held() = Some(Running {
         fg,
         xell,
@@ -442,8 +457,8 @@ pub(crate) fn swap_chain(
         meter: Meter::new(),
     });
     SHOWN_EACH.store(0, Relaxed);
-    // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
-    unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()
+    PRESENTS.store(true, Relaxed);
+    Some(swap_chain)
 }
 
 fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {

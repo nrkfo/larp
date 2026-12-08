@@ -308,9 +308,9 @@ pub fn status() -> String {
     if crate::xefg::presents() {
         return match crate::xefg::status() {
             Some((version, shown)) => {
-                format!("Intel XeSS {version} {shown}x generates (chosen in the launcher); these entries count in a run without it.")
+                format!("Intel XeSS {version} {shown}x generates. Set XeSS Frame Generation to Off and restart to use this setting.")
             }
-            None => "Intel XeSS frame generation is on (chosen in the launcher), waiting for the upscaler's frames; these entries count in a run without it.".to_owned(),
+            None => "Intel XeSS frame generation is waiting for upscaler frames. Set XeSS Frame Generation to Off and restart to use this setting.".to_owned(),
         };
     }
     let asked = asked();

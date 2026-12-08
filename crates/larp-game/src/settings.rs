@@ -58,6 +58,8 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// XeSS frame generation multiplier (0 off, 2 to 4), chosen before creating the swap chain.
+    XessFrameGeneration,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -115,6 +117,7 @@ impl Target {
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::XessFrameGeneration => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -143,6 +146,7 @@ impl Target {
             | Target::HdrPeakNits
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::XessFrameGeneration
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -567,6 +571,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "xess_fg",
+        page: Page::Picture,
+        label: "XeSS Frame Generation",
+        about: "Use Intel XeSS frame generation instead of the selected frame generator. The GPU and runtime determine the maximum multiplier. Off restores the Frame generator and Frame generation settings.",
+        target: Target::XessFrameGeneration,
+        choices: &[c("off", 0.0), c("2x", 2.0), c("3x", 3.0), c("4x", 4.0)],
+        when: When::Start("XeSS frame generation requires its own swap chain"),
+        env: Some("LARP_XESS_FG"),
     },
     Setting {
         key: "reflex",
