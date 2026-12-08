@@ -642,6 +642,38 @@ pub fn no_live_quads_key() -> Option<String> {
     no_live_quads().key(live_quads_host())
 }
 
+/// `LARP_KILLS_GO_ON`: the pixel programs whose killed lanes go on with their quad
+/// ([`structure::live_quad_sources`]) that are translated with every lane going on past the
+/// kill, the killed ones until the export ([`lower::with_kills_going_on`]). Read as
+/// `LARP_NO_LIVE_QUADS` is (`0`, `all`, a list of program hashes); unset, none. It wins over
+/// `LARP_NO_LIVE_QUADS` for the programs it takes.
+///
+/// A third form beside the two of [`NoLiveQuads`]: as the first, a lane that goes on past a
+/// kill has its quad partners, so a sample past the kill has its derivatives (with the lanes
+/// leaving at the kill, the form an AMD host takes, it has not: the level of detail of a
+/// texture sampled past a kill is undefined in the pixels beside a killed one, which shows as
+/// coarse blocks around alpha-tested foliage); as the second, no lane reads the live bits of
+/// its quad (`isHelperLane`, four `QuadReadLaneAt`) and none leaves at the kill: the two
+/// things the first form does where the AMD Windows driver removed the device (#353).
+fn kills_go_on() -> &'static NoLiveQuads {
+    static ASKED: std::sync::OnceLock<NoLiveQuads> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| read_kills_go_on(std::env::var("LARP_KILLS_GO_ON").ok().as_deref()))
+}
+
+/// [`NoLiveQuads`] of a `LARP_KILLS_GO_ON` value: read as `LARP_NO_LIVE_QUADS` is, but with no
+/// default by host: unset or not readable, it takes no program on any host.
+fn read_kills_go_on(value: Option<&str>) -> NoLiveQuads {
+    match read_no_live_quads(value).0 {
+        NoLiveQuads::ByHost => NoLiveQuads::None,
+        asked => asked,
+    }
+}
+
+/// `LARP_KILLS_GO_ON` as read, for the log: `all`, a list of hashes, or nothing.
+pub fn kills_go_on_key() -> Option<String> {
+    kills_go_on().key(false)
+}
+
 /// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD card under Windows only. The
 /// device losses it avoids were AMD's Windows driver's (`amdxc64`); under Wine the programs go
 /// to vkd3d-proton and RADV/ACO, which run the first form, and the other form there gives the
@@ -661,6 +693,16 @@ pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, Shader
     structure::without_live_quads(|| translate_structured(&c, &native, &p))
 }
 
+/// [`translate`] with every lane of a pixel program going on past its kills, whatever the
+/// switches say: the form `LARP_KILLS_GO_ON` picks, for tools and tests.
+pub fn translate_going_on_past_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let native = translated_program(&c)?;
+    let p = crate::spill::build(&native)?;
+    FELL_BACK.with(|f| f.set(None));
+    lower::with_kills_going_on(|| translate_structured(&c, &native, &p))
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is
@@ -670,6 +712,17 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    if kills_go_on().takes(false, by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
+        // Every lane goes on past the kills; a program that does not translate so leaves at
+        // them, as one that does not translate in the first form does.
+        return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+            Err(e) => {
+                FELL_BACK.with(|f| f.set(Some(e)));
+                structure::without_live_quads(|| translate_structured(c, native, p))
+            }
+            r => r,
+        };
     }
     if no_live_quads().takes(live_quads_host(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
@@ -1489,10 +1542,37 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{NoLiveQuads, parse_no_live_quads, read_no_live_quads};
+    use super::{NoLiveQuads, parse_no_live_quads, read_kills_go_on, read_no_live_quads};
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
+
+    /// `LARP_KILLS_GO_ON` has no default by host: unset, off or not readable, it takes no
+    /// program and is in no key, on an AMD host too, so a run without it is translated as
+    /// before the switch. `all` and a list take what the same words take for
+    /// `LARP_NO_LIVE_QUADS`, on any host.
+    #[test]
+    fn kills_go_on_takes_no_program_unless_it_is_asked_for() {
+        for none in [None, Some(""), Some("  "), Some("0"), Some("off"), Some("junk"), Some("c10e7d95")] {
+            let asked = read_kills_go_on(none);
+            assert_eq!(asked, NoLiveQuads::None, "{none:?}");
+            for amd in [false, true] {
+                assert!(!asked.takes(amd, A) && !asked.takes(amd, B), "{none:?} amd={amd}");
+                assert_eq!(asked.key(amd), None, "{none:?} amd={amd}");
+            }
+        }
+        for all in ["1", "all", " ALL ", "all,c10e7d95d8266d2a"] {
+            let asked = read_kills_go_on(Some(all));
+            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
+            assert!(asked.takes(false, A) && asked.takes(true, B), "{all:?}");
+            assert_eq!(asked.key(false).as_deref(), Some("all"), "{all:?}");
+        }
+        let asked = read_kills_go_on(Some("0xC10E7D95D8266D2A"));
+        assert_eq!(asked, NoLiveQuads::Named(vec![A]));
+        for amd in [false, true] {
+            assert!(asked.takes(amd, A) && !asked.takes(amd, B));
+        }
+    }
 
     #[test]
     fn unset_takes_every_program_on_an_amd_host_and_none_on_another() {
