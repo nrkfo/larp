@@ -342,7 +342,7 @@ mod windows_gdi {
         let count = units.len() as i32;
 
         // Font height slightly below cell height so ascenders/descenders fit cleanly.
-        let mut font_px = ((height_px as f32 * 0.82).round() as i32).max(8);
+        let font_px = ((height_px as f32 * 0.82).round() as i32).max(8);
 
         let info = BitmapInfo {
             header: BitmapInfoHeader {
@@ -403,7 +403,6 @@ mod windows_gdi {
                         DeleteObject(font);
                         font = narrower;
                         old_font = SelectObject(dc, font);
-                        font_px = scaled;
                         GetTextExtentPoint32W(dc, units.as_ptr(), count, &mut extent);
                     }
                 }

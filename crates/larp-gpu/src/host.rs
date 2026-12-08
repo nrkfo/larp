@@ -2891,8 +2891,8 @@ fn require_ray_queries(device: &ID3D12Device) {
             CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
                 .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
         }
-        .and_then(|a| unsafe { a.GetDesc1() }.ok())
-        .is_some_and(|d| d.VendorId == 0x1002);
+        .and_then(|a| unsafe { a.GetDesc1() })
+        .is_ok_and(|d| d.VendorId == 0x1002);
     let allow_no_rt = larp_core::switch::on("LARP_ALLOW_NO_RT") || amd_without_explicit_refusal;
     match ray_queries(tier, allow_no_rt) {
         RayQueries::Supported => {}
