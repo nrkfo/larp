@@ -213,3 +213,13 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+/// Whether the host D3D12 device has already been initialized.
+pub fn host_initialized() -> bool {
+    host::host_if_initialized().is_some()
+}
+
+/// Whether the initialized host GPU adapter is AMD (`VendorId == 0x1002`).
+pub fn is_amd_gpu() -> bool {
+    host::host_if_initialized().is_some_and(host::Host::is_amd)
+}

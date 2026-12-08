@@ -301,6 +301,9 @@ pub fn resetting() {
             scale = f32::from_bits(asked as u32),
             "upscaler: the settings' choice taken at the title's frame reset"
         );
+        if was != NOT_TAKEN {
+            crate::host::wait_gpu_idle();
+        }
     }
 }
 
@@ -1293,6 +1296,8 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
+    // Wait for in-flight GPU work before freeing upscaler intermediate buffers.
+    crate::host::wait_gpu_idle();
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
