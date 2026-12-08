@@ -1528,7 +1528,7 @@ mod tests {
     #[test]
     fn xess_frame_generation_uses_multipliers_and_requires_a_restart() {
         let s = SETTINGS.iter().find(|s| s.key == "xess_fg").expect("the XeSS FG option");
-        assert!(matches!(s.when, When::Start(_)));
+        assert!(matches!(s.when, larp_game::settings::When::Start(_)));
         assert_eq!(s.env, Some("LARP_XESS_FG"));
         assert_eq!(s.target.layer_default(), Some("off"));
         for (text, multiplier) in [("off", 0.0), ("2", 2.0), ("2X", 2.0), ("3x", 3.0), ("4x", 4.0)] {
