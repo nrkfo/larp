@@ -216,6 +216,19 @@ pub fn run(
     } else if matches!(console, Console::SeriesS) {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
+    // Avoid reserving ~412-512 MiB of VRAM for ray tracing when RT is off
+    // (Series S profile or explicit `ray_tracing = off` in settings.ini), unless `LARP_RT=1`.
+    let rt_forced_on = std::env::var_os("LARP_RT").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
+    if !rt_forced_on {
+        let rt_setting_off = larp_hle::settings::layer_value(
+            &larp_hle::runtime::title().settings_file(),
+            "ray_tracing",
+        )
+        .is_some_and(|v| v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false"));
+        if rt_setting_off || matches!(console, Console::SeriesS) {
+            larp_hle::bvh::set_rt_disabled(true);
+        }
+    }
     drop(original);
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));

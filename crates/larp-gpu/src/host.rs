@@ -2885,17 +2885,29 @@ fn ray_queries_partial(wine: bool) -> String {
 fn require_ray_queries(device: &ID3D12Device) {
     let tier = raytracing_tier(device);
     let wine = on_wine();
-    match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
+    let amd_without_explicit_refusal = std::env::var_os("LARP_ALLOW_NO_RT").as_deref()
+        != Some(std::ffi::OsStr::new("0"))
+        && unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+        }
+        .and_then(|a| unsafe { a.GetDesc1() }.ok())
+        .is_some_and(|d| d.VendorId == 0x1002);
+    let allow_no_rt = larp_core::switch::on("LARP_ALLOW_NO_RT") || amd_without_explicit_refusal;
+    match ray_queries(tier, allow_no_rt) {
         RayQueries::Supported => {}
         RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
         RayQueries::Unknown => {
             tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off")
         }
-        RayQueries::AllowedWithout => tracing::warn!(
-            tier = %tier_text(tier.unwrap_or(0)),
-            "host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off and its work is \
-             dropped; expect stalls or a crash in 3D scenes"
-        ),
+        RayQueries::AllowedWithout => {
+            crate::rt::set_disabled(true);
+            tracing::warn!(
+                tier = %tier_text(tier.unwrap_or(0)),
+                "host device: no DXR, run anyway (LARP_ALLOW_NO_RT / AMD Tier 0.0): host ray tracing is off and its work is \
+                 dropped"
+            );
+        }
         RayQueries::Refused => {
             // The log is the process' stderr, so this one line reaches both.
             tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
@@ -11424,7 +11436,16 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            while WaitForSingleObject(self.event, 1000) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                                if self.device.GetDeviceRemovedReason().is_err() {
+                                    fail(format_args!(
+                                        "host GPU device removed while waiting for a synchronous submission of {} lists{}{}",
+                                        runs.len(),
+                                        self.removal_data(runs),
+                                        last_notes(runs)
+                                    ));
+                                }
+                            }
                         }
                         stood(started);
                         working(true);
@@ -14073,7 +14094,6 @@ fn unfinished_flights() {
 /// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
 /// removed device's fences stay where they were (its `command.c`,
 /// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-#[cfg(feature = "diagnostics")]
 fn wait_long(event: HANDLE, what: &str) {
     loop {
         // SAFETY: an event of ours.
@@ -14111,9 +14131,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        wait_long(event, what);
     }
 }
 
