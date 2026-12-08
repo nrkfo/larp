@@ -765,15 +765,18 @@ const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
 /// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
 /// [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
-    if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
+    let high_pressure = crate::host::high_memory_pressure();
+    let max_bytes = if high_pressure { 8 << 20 } else { SNAPSHOT_POOL_KEPT };
+    let max_count = if high_pressure { 2 } else { 8 };
+    if v.capacity() == 0 || v.capacity() > max_bytes {
         return;
     }
     let dropped = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.push(v);
         pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-        let mut dropped = if pool.len() > 8 {
-            pool.drain(8..).collect::<Vec<_>>()
+        let mut dropped = if pool.len() > max_count {
+            pool.drain(max_count..).collect::<Vec<_>>()
         } else {
             Vec::new()
         };
@@ -781,7 +784,7 @@ fn give_back(v: Vec<u8>) {
         let mut i = 0;
         while i < pool.len() {
             let next = total.saturating_add(pool[i].capacity());
-            if next <= SNAPSHOT_POOL_KEPT {
+            if next <= max_bytes {
                 total = next;
                 i += 1;
             } else {
@@ -1618,7 +1621,10 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        if crate::host::high_memory_pressure() {
+            idle_ms = idle_ms.min(500);
+        }
         // With the card's memory at its target, a window whose copy is in
         // it goes after the shortest wait, whatever the PC's memory says.
         let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());

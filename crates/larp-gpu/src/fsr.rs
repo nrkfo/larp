@@ -190,6 +190,7 @@ unsafe impl Sync for Runtime {}
 impl Drop for Runtime {
     fn drop(&mut self) {
         let Some(api) = ffx::api(self.library) else { return };
+        crate::host::wait_gpu_idle();
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a context the runtime made, used by nothing still to run.
         let result = unsafe { (api.destroy)(context, std::ptr::null()) };
