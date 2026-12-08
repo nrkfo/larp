@@ -305,23 +305,11 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
-/// Keep enough cleared draw states for the observed ~100-list gameplay load,
-/// without inheriting the much larger host-list retention ceiling.
-const SPARE_STATES_MOST: usize = 128;
-
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
-/// recording. At most [`SPARE_STATES_MOST`] of them.
+/// recording. At most [`IDLE_MOST`]'s count of them.
 static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
-
-fn keep_spare_state(spare: &mut Vec<crate::draw::State>, state: crate::draw::State) -> bool {
-    if spare.len() >= SPARE_STATES_MOST {
-        return false;
-    }
-    spare.push(state);
-    true
-}
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
@@ -344,11 +332,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
-            list.mark_title();
-            Some(list)
-        }),
+        None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
 
@@ -357,13 +341,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
 fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
-        crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
-            list.mark_title();
-            Some(list)
-        })
-    })
+    idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -401,7 +379,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !states.is_empty() {
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             for state in states {
-                if !keep_spare_state(&mut spare, state) {
+                if spare.len() < IDLE_MOST.0 {
+                    spare.push(state);
+                } else {
                     break;
                 }
             }
@@ -426,7 +406,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if let Some(mut state) = _state {
             state.clear();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = keep_spare_state(&mut spare, state);
+            if spare.len() < IDLE_MOST.0 {
+                spare.push(state);
+            }
         }
         drop(_uploads);
         if !ran.contains(&i) {
@@ -920,10 +902,7 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list() {
-            Ok(mut list) => {
-                list.mark_title();
-                Some(list)
-            }
+            Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "command lists: no host command list");
                 None
@@ -1113,7 +1092,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
-            list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -3227,46 +3205,5 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
-    }
-}
-
-#[cfg(test)]
-mod spare_state_tests {
-    use super::*;
-
-    #[test]
-    fn spare_state_pool_is_bounded() {
-        let mut spare = Vec::with_capacity(SPARE_STATES_MOST + 1);
-        for _ in 0..=SPARE_STATES_MOST {
-            let _ = keep_spare_state(&mut spare, crate::draw::State::default());
-        }
-        assert_eq!(spare.len(), SPARE_STATES_MOST);
-    }
-
-    #[test]
-    #[ignore = "synthetic A/B: inline State storage only; nested capacities are not included"]
-    fn benchmark_spare_state_pool_retention_ab() {
-        let mut baseline = Vec::with_capacity(IDLE_MOST.0);
-        for _ in 0..IDLE_MOST.0 {
-            baseline.push(crate::draw::State::default());
-        }
-
-        let mut bounded = Vec::with_capacity(SPARE_STATES_MOST);
-        for _ in 0..IDLE_MOST.0 {
-            let _ = keep_spare_state(&mut bounded, crate::draw::State::default());
-        }
-
-        let baseline_bytes = baseline.capacity() * std::mem::size_of::<crate::draw::State>();
-        let bounded_bytes = bounded.capacity() * std::mem::size_of::<crate::draw::State>();
-        println!(
-            "legacy pool: {} states / {} inline bytes; bounded pool: {} states / {} inline bytes",
-            baseline.len(),
-            baseline_bytes,
-            bounded.len(),
-            bounded_bytes
-        );
-        assert_eq!(baseline.len(), IDLE_MOST.0);
-        assert_eq!(bounded.len(), SPARE_STATES_MOST);
-        assert_eq!(bounded_bytes * 8, baseline_bytes);
     }
 }

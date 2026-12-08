@@ -36,6 +36,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Larp\cache` after updating drivers or `larp.exe`.
   - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
+  - **Removed a few seconds after entering the world, every run (`0x887A0006`):** from v1.1.8-amd the AMD build translates the pixel shaders that triggered this in another form by default (`LARP_NO_LIVE_QUADS`, #353). The log says so at start: `shader translation: killed pixels leave at the kill, not with their quad`. If that line is missing on an AMD card, the wrong build is running (the Stable `larp.exe` does not do this). The first start after updating translates the shaders and recompiles most pipelines once.
 - **Which D3D12 runtime runs:** larp.exe asks Windows for the Agility SDK runtime in `bin\D3D12\` (1.620). If that `D3D12Core.dll` is missing, or is another version, larp uses Windows' own runtime or the file's version, and says so in the log (`D3D12 runtime: asking Windows for SDK version ...`). To bisect a device removal, `set LARP_AGILITY=0` runs on Windows' own D3D12 runtime instead (it also turns byte-offset buffer views off).
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
@@ -61,7 +62,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 ### D. `Error: no replacement shaders: none of these folders exists`
 - **Cause:** You ran `larp.exe` outside the Larp runtime folder. (A source build run from `target\release\` finds `target\shader-replace` on its own; with a custom `CARGO_TARGET_DIR`, set `LARP_SHADER_REPLACE` to the repository's `target\shader-replace`.)
-- **Fix:** Copy `larp.exe` into your full Larp package's **`Larp\bin\`** folder (right beside `shader-replace\`, `dlss\`, and `fsr\`), and start the game via `series-s.cmd` or `series-x.cmd`. To run a source build's `target\release\larp.exe` in place, see [Running a source build in place](../README.md#running-a-source-build-in-place) for the other runtime files.
+- **Fix:** Copy `larp.exe` into your full Larp package's **`Larp\bin\`** folder (right beside `shader-replace\`, `dlss\`, and `fsr\`), and start the game via `series-s.cmd` or `series-x.cmd`.
 
 ### E. Command Prompt Opens and Closes Immediately
 - **Cause:** Either `configure.cmd` was never run (`no game-dir.txt`), `game-dir.txt` points to the wrong folder (no `game_scarlett_master.exe`), `options.ini` has an invalid value (`frame_rate` only accepts `30`, `40`, or `60`), or you double-clicked `larp.exe` directly.
@@ -166,7 +167,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ## 5. How to Report a Bug Properly (`larp zip-logs`)
 
-If your issue isn't solved above, bundle your logs with the following steps. The tool masks common Windows and Linux profile paths in text. Review file names and contents for personal information before sharing.
+If your issue isn't solved above, bundle your logs safely in one click (this **automatically strips your Windows username** from all paths!):
 
 1. Open **PowerShell** or **Command Prompt** and run:
    ```powershell

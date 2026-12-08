@@ -120,7 +120,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex"]),
+            ("look.section.latency", &["reflex", "antilag2"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
@@ -990,9 +990,9 @@ const INK: Rgb = (0x24, 0x00, 0x38);
 const PINK: Rgb = (0xFD, 0x74, 0xAF);
 const DIM: Rgb = (0xB8, 0x9C, 0xC0);
 
-const TITLE_FACE: &str = "Segoe UI";
-const HEAD_FACE: &str = "Segoe UI";
-const BODY_FACE: &str = "Segoe UI";
+const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
+const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
+const BODY_FACE: &str = "Verdana";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
 
 #[repr(C)]
@@ -1150,7 +1150,7 @@ impl Canvas {
     fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let top = mid - font.1 as f32 * 0.66;
+        let top = mid - font.1 as f32 * if font.0 == BODY_FACE { 0.70 } else { 0.62 };
         // SAFETY: our DC and font; the text is ours.
         unsafe {
             SelectObject(self.dc, f);
@@ -1379,20 +1379,20 @@ fn draw_control(
     match control {
         Control::Switch(on) => {
             // The word, then the switch at the right.
-            let (x, wd, ht) = (geo.x(arrow_right - 45.0), geo.s(61.0), geo.s(28.0));
+            let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
             let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
             let r = ht / 2.0 - geo.s(3.0);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
             c.disc(cx, mid, r, IVORY);
-            c.text_right(geo.x(arrow_right - 65.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
+            c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
         }
         Control::Choice => {
             // As Darner's: the value, its place in the list ("1 / 4"), then both arrows at the right.
             let left = geo.x(arrow_right - 36.0);
             let right = geo.x(arrow_right);
             let at = values.iter().position(|v| v == value);
-            let mut end = geo.x(arrow_right - 65.0);
+            let mut end = geo.x(855.0);
             if let (Some(i), true) = (at, values.len() > 1) {
                 let count = format!("{}  /  {}", i + 1, values.len());
                 c.text_right(end, mid, &count, font, ink);
@@ -1474,22 +1474,22 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     let line_t = geo.s(1.5).max(1.0);
-    let tab_font = (TITLE_FACE, geo.px(25.0), 600);
-    let heading_font = (HEAD_FACE, geo.px(32.0), 600);
-    let label_font = (BODY_FACE, geo.px(23.0), 400);
-    let help_font = (BODY_FACE, geo.px(24.0), 400);
-    let help_strong = (BODY_FACE, geo.px(24.0), 600);
+    let tab_font = (TITLE_FACE, geo.px(27.0), 400);
+    let heading_font = (HEAD_FACE, geo.px(35.0), 400);
+    let label_font = (BODY_FACE, geo.px(24.0), 400);
+    let help_font = (BODY_FACE, geo.px(25.0), 400);
+    let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
     // The title and the tabs.
-    c.text(geo.x(56.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(34.0), 600), WHITE);
+    c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
     // is in sight. The keys that turn the tabs at both ends.
-    let (ty0, ty1) = (geo.y(79.0), geo.y(114.0));
+    let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
     let tmid = (ty0 + ty1) / 2.0;
     let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
-    let (room0, room1) = (geo.x(98.0), geo.x(1052.0));
+    let (room0, room1) = (geo.x(76.0), geo.x(985.0));
     let (pad_x, gap, slant, fade) = (geo.s(15.0), geo.s(6.0), geo.s(6.0), geo.s(56.0));
     let widths: Vec<f32> = v.tabs.iter().map(|n| c.width(n, tab_font) + 2.0 * pad_x).collect();
     let mut starts = Vec::with_capacity(widths.len());
@@ -1560,7 +1560,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     let right_key = (room0 + row_len.min(room) + geo.s(35.0)).min(room1 + geo.s(35.0));
-    for (kname, kx) in [(key_l, geo.x(70.0)), (key_r, right_key)] {
+    for (kname, kx) in [(key_l, geo.x(48.0)), (key_r, right_key)] {
         let kf = (HEAD_FACE, geo.px(19.0), 700);
         let kw = c.width(kname, kf);
         let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
@@ -1592,8 +1592,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
-    let (lx0, lx1): (f32, f32) = (56.0, 1044.0);
-    let arrow_right = 1005.0;
+    let (lx0, lx1): (f32, f32) = (33.0, 970.0);
+    let arrow_right = 925.0;
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
@@ -1620,12 +1620,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 if picked {
                     c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
                 } else {
-                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(lx1 - 20.0), geo.y(y1), WHITE, 0.18, false);
+                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
                 }
                 if *pending {
                     c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
                 }
-                let label = c.fitted(label, label_font, geo.s(560.0));
+                let label = c.fitted(label, label_font, geo.s(520.0));
                 c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
                 let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
                 draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
@@ -1644,7 +1644,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // More above or below: a thin light bar at the list's right, as long as the part shown.
     let total = content_end - top;
     if total > bottom - top + 0.5 {
-        let (bx0, bx1) = (geo.x(1052.0), geo.x(1059.0));
+        let (bx0, bx1) = (geo.x(978.0), geo.x(985.0));
         let shown = (bottom - top) / total;
         let t0 = top + (bottom - top) * (scroll / total);
         let t1 = (t0 + (bottom - top) * shown).min(bottom);
@@ -1653,7 +1653,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // The help on the right: the title level with the first heading, a pink line under it,
     // then the text 39 a line.
-    let (hx0, hx1): (f32, f32) = (1130.0, 1864.0);
+    let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
     let mut hy = top;
     c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
     c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
@@ -1697,19 +1697,19 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     }
 
     // The foot: what the menu says, and the buttons.
-    let foot_mid = geo.y(1032.0);
-    let foot_px = geo.px(28.0);
-    let mut right = geo.x(1864.0);
+    let foot_mid = geo.y(1036.0);
+    let foot_px = geo.px(30.0);
+    let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
         right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
         right -= geo.s(36.0);
     }
     if let Some(note) = &v.foot_note {
-        let f = (BODY_FACE, geo.px(23.0), 400);
-        let beside = right - geo.x(56.0);
-        let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(986.0), geo.s(1808.0)) };
+        let f = (BODY_FACE, geo.px(24.0), 400);
+        let beside = right - geo.x(33.0);
+        let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
         let note = c.fitted(note, f, room);
-        c.text(geo.x(56.0), mid, &note, f, PINK);
+        c.text(geo.x(33.0), mid, &note, f, PINK);
     }
 
     // Reset the tab? Over all of it.

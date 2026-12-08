@@ -1689,21 +1689,6 @@ impl Store {
         let frame = crate::frame::current();
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
-            if let Some(f) = crate::cardmem::figures()
-                && f.used > f.target()
-            {
-                let going: u64 = self.going.iter().map(|g| g.2).sum();
-                let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
-                if asked > 0
-                    && let Some([heaps, taken]) = crate::texheap::bytes()
-                {
-                    let mut free = heaps.saturating_sub(taken) + going;
-                    while free < asked {
-                        let Some(bytes) = self.drop_oldest(frame) else { break };
-                        free += bytes;
-                    }
-                }
-            }
             return;
         }
         self.looked = Some(frame);
@@ -1762,9 +1747,6 @@ impl Store {
 fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
-        (None, Some(target)) if crate::cardmem::is_amd_constrained(target) => {
-            (target / 32).clamp(64 << 20, 128 << 20)
-        }
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
         (None, None) => 0,
     }
@@ -1830,18 +1812,6 @@ pub(crate) fn kept_bytes() -> u64 {
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
-}
-
-/// Drops all unused kept mip textures immediately (e.g. when `texture_detail`
-/// is lowered at runtime in the F10 menu).
-pub(crate) fn flush_kept() {
-    if crate::host::host_if_initialized().is_none() {
-        return;
-    }
-    let frame = crate::frame::current();
-    with_mips(|m| {
-        while m.store.drop_oldest(frame).is_some() {}
-    });
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

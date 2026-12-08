@@ -42,8 +42,7 @@ SUPERSEDES_RE = re.compile(r"\b(?:supersede[sd]?|replace[sd]?)\s*:?\s*(?:PR\s*)?
 
 
 def gh(*args, stdin=None):
-    # gh speaks UTF-8; the default would be the locale's code page (cp1252 on Windows).
-    out = subprocess.run(["gh", *args], input=stdin, capture_output=True, encoding="utf-8")
+    out = subprocess.run(["gh", *args], input=stdin, capture_output=True, text=True)
     if out.returncode != 0:
         sys.exit(f"gh {' '.join(args[:2])} failed: {out.stderr.strip()}")
     return out.stdout
@@ -358,7 +357,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    # A redirected stdout takes the locale's code page (cp1252 on Windows), which has neither the
-    # zero-width space cell() writes after "@" nor most non-Latin titles.
-    sys.stdout.reconfigure(encoding="utf-8")
     sys.exit(main())

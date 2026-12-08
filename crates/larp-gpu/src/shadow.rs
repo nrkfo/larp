@@ -342,20 +342,6 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
-const WINDOW_MAPPED_MOST_AMD_8GB: u64 = 1536 << 20;
-
-fn window_mapped_most() -> u64 {
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
-        if crate::host::host_if_initialized()
-            .is_some_and(|h| h.is_amd() && h.adapter_memory() > 0 && h.adapter_memory() <= (9 << 30))
-        {
-            WINDOW_MAPPED_MOST_AMD_8GB
-        } else {
-            WINDOW_MAPPED_MOST
-        }
-    })
-}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -419,7 +405,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -765,18 +751,15 @@ const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
 /// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
 /// [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
-    let high_pressure = crate::host::high_memory_pressure();
-    let max_bytes = if high_pressure { 8 << 20 } else { SNAPSHOT_POOL_KEPT };
-    let max_count = if high_pressure { 2 } else { 8 };
-    if v.capacity() == 0 || v.capacity() > max_bytes {
+    if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
         return;
     }
     let dropped = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.push(v);
         pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-        let mut dropped = if pool.len() > max_count {
-            pool.drain(max_count..).collect::<Vec<_>>()
+        let mut dropped = if pool.len() > 8 {
+            pool.drain(8..).collect::<Vec<_>>()
         } else {
             Vec::new()
         };
@@ -784,7 +767,7 @@ fn give_back(v: Vec<u8>) {
         let mut i = 0;
         while i < pool.len() {
             let next = total.saturating_add(pool[i].capacity());
-            if next <= max_bytes {
+            if next <= SNAPSHOT_POOL_KEPT {
                 total = next;
                 i += 1;
             } else {
@@ -1621,21 +1604,11 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        if crate::host::high_memory_pressure() {
-            idle_ms = idle_ms.min(500);
-        }
+        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         // With the card's memory at its target, a window whose copy is in
         // it goes after the shortest wait, whatever the PC's memory says.
         let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let amd_8gb = crate::cardmem::figures().is_some_and(|f| crate::cardmem::is_amd_constrained(f.budget));
-        let vram_idle_ms = if vram_tight {
-            if amd_8gb { idle_ms.min(500) } else { idle_ms.min(2_000) }
-        } else if amd_8gb {
-            idle_ms.min(5_000)
-        } else {
-            idle_ms
-        };
+        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {

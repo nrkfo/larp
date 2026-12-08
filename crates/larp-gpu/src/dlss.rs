@@ -301,9 +301,6 @@ pub fn resetting() {
             scale = f32::from_bits(asked as u32),
             "upscaler: the settings' choice taken at the title's frame reset"
         );
-        if was != NOT_TAKEN {
-            crate::host::wait_gpu_idle();
-        }
     }
 }
 
@@ -894,32 +891,19 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
 }
 
 /// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-/// Read once, at NGX's start: a value it does not know is said once.
 fn preset() -> u32 {
-    let value = std::env::var("LARP_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
-        tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
-        );
-        PRESET_M
-    })
-}
-
-/// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
-/// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is M; anything else is the trimmed value, refused.
-fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
-    let v = value.unwrap_or("").trim();
-    if v.is_empty() {
-        return Ok(PRESET_M);
-    }
-    match v.parse::<u32>() {
-        Ok(n @ 0..=15) => Ok(n),
-        Ok(_) => Err(v),
-        Err(_) => match v.to_ascii_uppercase().as_bytes() {
-            [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
-            _ => Err(v),
-        },
+    match std::env::var("LARP_DLSS_PRESET") {
+        Ok(v) => {
+            let v = v.trim();
+            match v.parse::<u32>() {
+                Ok(n) => n,
+                Err(_) => match v.to_ascii_uppercase().as_bytes() {
+                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
+                    _ => PRESET_M,
+                },
+            }
+        }
+        Err(_) => PRESET_M,
     }
 }
 
@@ -1296,8 +1280,6 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    // Wait for in-flight GPU work before freeing upscaler intermediate buffers.
-    crate::host::wait_gpu_idle();
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
@@ -1806,7 +1788,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, parse_negate_jitter};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1863,27 +1845,6 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
-    }
-
-    #[test]
-    fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: M, nothing to say.
-        for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
-        }
-        assert_eq!(parse_preset(Some("L")), Ok(12));
-        assert_eq!(parse_preset(Some(" k ")), Ok(11));
-        assert_eq!(parse_preset(Some("13")), Ok(13));
-        assert_eq!(parse_preset(Some("0")), Ok(0));
-        assert_eq!(parse_preset(Some("15")), Ok(15));
-        // Refused, with the trimmed value for the warning: the caller asks M.
-        assert_eq!(parse_preset(Some("Z")), Err("Z"));
-        assert_eq!(parse_preset(Some(" z ")), Err("z"));
-        assert_eq!(parse_preset(Some("KL")), Err("KL"));
-        assert_eq!(parse_preset(Some("16")), Err("16"));
-        assert_eq!(parse_preset(Some("99")), Err("99"));
-        assert_eq!(parse_preset(Some("-1")), Err("-1"));
-        assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
     }
 }
 

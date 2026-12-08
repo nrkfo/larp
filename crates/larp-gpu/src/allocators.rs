@@ -117,26 +117,6 @@ fn free(pooled: Arc<Pooled>) {
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
 
-/// Trims each kind's [`FREE`] list to at most `keep_per_kind` allocators,
-/// dropping excess allocators outside the lock so native D3D12 command
-/// allocator memory is returned to the driver under memory pressure.
-pub(crate) fn trim_free(keep_per_kind: usize) {
-    let mut dropped = Vec::new();
-    {
-        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
-        for list in &mut *free {
-            trim_vec_tail(list, keep_per_kind, &mut dropped);
-        }
-    }
-    drop(dropped);
-}
-
-fn trim_vec_tail<T>(list: &mut Vec<T>, keep: usize, dropped: &mut Vec<T>) {
-    if list.len() > keep {
-        dropped.extend(list.drain(keep..));
-    }
-}
-
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
@@ -167,15 +147,6 @@ mod tests {
         assert!(allocators.is_empty());
         assert_eq!(allocators.as_ptr(), allocation);
         assert_eq!(allocators.capacity(), capacity);
-    }
-
-    #[test]
-    fn trim_vec_tail_keeps_prefix_and_collects_excess() {
-        let mut items = vec![1, 2, 3, 4, 5];
-        let mut dropped = Vec::new();
-        super::trim_vec_tail(&mut items, 2, &mut dropped);
-        assert_eq!(items, [1, 2]);
-        assert_eq!(dropped, [3, 4, 5]);
     }
 }
 
@@ -321,15 +292,16 @@ pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
 }
 
-/// Since the last report (diagnostics): untouched host lists skipped without
-/// submission (`crate::host::HostList::untouched`: no draw, dispatch, copy,
-/// clear, texture state, barrier, or bottom-of-pipe write).
+/// Since the last report (diagnostics): host lists sent that hold no work
+/// by `crate::host::HostList::untouched` (no draw, dispatch, copy, clear,
+/// texture state or bottom-of-pipe write; barriers on no texture and state
+/// alone do not count).
 #[cfg(feature = "diagnostics")]
 static UNTOUCHED: AtomicU64 = AtomicU64::new(0);
 
-/// An untouched host list with no work was skipped without submission (diagnostics).
+/// A host list with no work by that measure was sent (diagnostics).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn skipped_untouched() {
+pub(crate) fn sent_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
@@ -340,7 +312,7 @@ pub(crate) fn log(frames: f64) {
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
-        "; host lists skipped as untouched (no work or barriers) {:.1}",
+        "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",
         UNTOUCHED.swap(0, Relaxed) as f64 / frames
     );
     #[cfg(not(feature = "diagnostics"))]

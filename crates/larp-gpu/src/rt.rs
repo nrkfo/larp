@@ -96,7 +96,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -193,12 +193,6 @@ unsafe impl Send for Ready {}
 unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
-static RT_DISABLED: AtomicBool = AtomicBool::new(false);
-
-/// Disables host ray tracing (and its ~412-512 MiB VRAM pools) before `ready()` runs.
-pub(crate) fn set_disabled(disabled: bool) {
-    RT_DISABLED.store(disabled, Ordering::Relaxed);
-}
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
@@ -228,12 +222,6 @@ fn made() -> Option<&'static Ready> {
 
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
-    if RT_DISABLED.load(Ordering::Relaxed)
-        || std::env::var_os("LARP_RT").is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
-    {
-        tracing::info!("host ray tracing: disabled by configuration (skipping RT buffer/pool allocation)");
-        return None;
-    }
     let host = host()?;
     let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
     TIER.store(tier as u64, Ordering::Relaxed);
@@ -2315,7 +2303,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
-        l.noted_barrier();
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
