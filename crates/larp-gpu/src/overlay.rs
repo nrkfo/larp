@@ -281,7 +281,7 @@ impl Look {
 
     /// The corner panel's: closer set, with no line around it.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 12, row: 22, border: false }
+        Look { scale, margin: 16, row: 24, border: false }
     }
 
     /// A length before scaling, in the picture's pixels.

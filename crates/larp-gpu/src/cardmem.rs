@@ -113,11 +113,23 @@ pub(crate) struct Figures {
     pub(crate) used: u64,
 }
 
+/// Whether the host is an AMD GPU with <= 9 GiB VRAM budget (e.g. 8 GB RDNA 2).
+#[inline]
+pub(crate) fn is_amd_constrained(budget: u64) -> bool {
+    budget <= (9 << 30) && crate::host::host_if_initialized().is_some_and(|h| h.is_amd())
+}
+
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// it, at least [`MARGIN_LEAST`] (wider margin on <= 8 GiB AMD GPUs to
+    /// prevent WDDM paging stalls).
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        let margin = if is_amd_constrained(self.budget) {
+            (self.budget / 10).max(512 << 20)
+        } else {
+            (self.budget / 16).max(MARGIN_LEAST)
+        };
+        self.budget.saturating_sub(margin)
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -203,6 +215,10 @@ pub fn ask_texture_drop(levels: u32) {
     let levels = levels.min(MOST_TEXTURE_DROP);
     if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
         tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
+        crate::mips::flush_kept();
+        if crate::host::host_if_initialized().is_some() {
+            crate::shadow::let_go_idle();
+        }
     }
 }
 
@@ -247,7 +263,12 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let cap = if is_amd_constrained(f.budget) {
+        f.budget / 2
+    } else {
+        f.budget / 10 * 8
+    };
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= cap;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -333,7 +354,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_bytes()),
             mb(all.saturating_sub(pooled))
         )
     });

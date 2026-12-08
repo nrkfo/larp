@@ -643,7 +643,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         match budgeted_wait(
-            p.lasting(),
+            p.lasting() || p.computes(),
             p.base.is_some(),
             p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
@@ -740,11 +740,18 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
+        let env_raw = std::env::var("LARP_PIPELINE_WAIT_MS").ok();
+        let budget = if let Some(ref raw) = env_raw {
+            parse_wait_budget(Some(raw.as_str()))
+        } else if crate::host::host_if_initialized().is_some_and(|h| h.is_amd()) {
+            Some(Duration::from_millis(8))
+        } else {
+            None
+        };
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
+                "pipelines: graphics pipelines use per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
             );
         }
         budget
@@ -1943,6 +1950,21 @@ fn next(worker: usize) -> Arc<Pending> {
 /// count, of which those past the first leave when the hold ends.
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// `low`, `medium`, `high`, `max` or a number.
+fn compiler_guard_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_COMPILER_GUARD").ok().as_deref().map(str::trim) {
+            Some("1" | "on" | "true" | "yes") => true,
+            Some("0" | "off" | "false" | "no") => false,
+            _ => crate::host::host_if_initialized().is_some_and(|h| h.is_amd()),
+        };
+        if on {
+            tracing::info!("pipelines: AMD compiler concurrency guard active (LARP_COMPILER_GUARD)");
+        }
+        on
+    })
+}
+
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -1958,10 +1980,14 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (workers, while_held) = match asked {
+    let (mut workers, mut while_held) = match asked {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
+    if asked.is_none() && compiler_guard_on() {
+        workers = workers.min(4);
+        while_held = while_held.min(4);
+    }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }

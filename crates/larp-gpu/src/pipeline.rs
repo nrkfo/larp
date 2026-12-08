@@ -585,8 +585,23 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
 /// `None` while it is being made, or if it cannot be made.
+fn no_live_quads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref().map(str::trim) {
+            Some("1" | "on" | "true" | "yes") => true,
+            Some("0" | "off" | "false" | "no") => false,
+            _ => crate::host::host_if_initialized().is_some_and(|h| h.is_amd()),
+        };
+        if on {
+            tracing::info!("pipelines: live quad mask variants disabled (LARP_NO_LIVE_QUADS)");
+        }
+        on
+    })
+}
+
 pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
+    if this.is_null() || no_live_quads() {
         return None;
     }
     let p = pipeline(this);

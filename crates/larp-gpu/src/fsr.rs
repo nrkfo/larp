@@ -397,8 +397,28 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
 /// layer's sharpening ([`crate::sharpen`]; the title asks none).
 pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
+    if desc.is_null() {
+        SKIPPED.fetch_add(1, Relaxed);
+        return ffx::ERROR;
+    }
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    if title.render[0] == 0
+        || title.render[1] == 0
+        || title.upscale[0] == 0
+        || title.upscale[1] == 0
+        || !title
+            .jitter
+            .iter()
+            .chain(&title.vectors_scale)
+            .chain(&title.planes)
+            .all(|v| v.is_finite())
+        || !title.fov.is_finite()
+        || title.fov <= 0.0
+    {
+        SKIPPED.fetch_add(1, Relaxed);
+        return ffx::ERROR;
+    }
     let Some(runtime) = ctx.runtime.clone() else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
