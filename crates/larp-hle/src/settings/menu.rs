@@ -616,6 +616,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 && !special(o) {
+        if active_xefg_value(s.opts[o].def.target).is_some() {
+            return;
+        }
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
@@ -989,12 +992,40 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
+pub(super) fn active_xefg_value(target: Target) -> Option<String> {
+    xefg_row_value(target, larp_gpu::xefg::swap_chain_multiplier())
+}
+
+fn xefg_row_value(target: Target, multiplier: Option<u32>) -> Option<String> {
+    let multiplier = multiplier?;
+    match target {
+        Target::FrameGenerator => Some("Intel XeSS (XeFG)".to_owned()),
+        Target::FrameGeneration => Some(format!("{multiplier}x")),
+        _ => None,
+    }
+}
+
+#[test]
+fn xefg_owns_only_the_current_backend_and_multiplier_rows() {
+    assert_eq!(xefg_row_value(Target::FrameGenerator, Some(2)).as_deref(), Some("Intel XeSS (XeFG)"));
+    assert_eq!(xefg_row_value(Target::FrameGeneration, Some(2)).as_deref(), Some("2x"));
+    assert_eq!(xefg_row_value(Target::XessFrameGeneration, Some(2)), None);
+    assert_eq!(xefg_row_value(Target::FrameGenerator, None), None);
+    assert_eq!(xefg_row_value(Target::FrameGeneration, None), None);
+}
+
 pub(super) fn setting_label(def: &larp_game::settings::Setting) -> &str {
+    if def.target == Target::XessFrameGeneration && larp_gpu::xefg::swap_chain_multiplier().is_some() {
+        return "XeSS FG after restart";
+    }
     let key = format!("setting.{}.label", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.label)
 }
 
 pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
+    if active_xefg_value(def.target).is_some() {
+        return "Intel XeSS owns frame generation for this run. Change XeSS FG after restart to Off and restart to use the other frame generation settings.";
+    }
     let key = format!("setting.{}.about", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
@@ -1288,8 +1319,12 @@ fn show_classic(s: &State) {
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
+        match (active_xefg_value(opt.def.target), &opt.env, s.menu.edit.filter(|_| selected)) {
+            (Some(value), _, _) => {
+                spans.push(span(VALUE_AT, value, Tone::Value));
+                spans.push(span(WHEN_AT, "this run", Tone::Now));
+            }
+            (None, Some((text, _)), _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
                 spans.push(span(
                     WHEN_AT,
@@ -1297,7 +1332,7 @@ fn show_classic(s: &State) {
                     Tone::Fixed,
                 ));
             }
-            (None, Some(e)) => {
+            (None, None, Some(e)) => {
                 spans.push(span(
                     VALUE_AT,
                     format!("< {} >", opt.display_text(pick(e))),
@@ -1306,7 +1341,7 @@ fn show_classic(s: &State) {
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
-            (None, None) => {
+            (None, None, None) => {
                 spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
@@ -1340,6 +1375,9 @@ fn show_classic(s: &State) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
+        Some(o) if active_xefg_value(o.def.target).is_some() => (
+            String::new(), Tone::Now, larp_gpu::xefg::menu_status(),
+        ),
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
                 larp_core::i18n::format("menu.effect.env", &[&var, text]),

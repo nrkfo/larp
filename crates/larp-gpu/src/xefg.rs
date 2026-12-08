@@ -158,7 +158,7 @@ pub(crate) fn dll_dir() -> Option<PathBuf> {
 }
 
 static ASKED: AtomicU32 = AtomicU32::new(0);
-static PRESENTS: AtomicBool = AtomicBool::new(false);
+static SWAP_CHAIN_MULTIPLIER: AtomicU32 = AtomicU32::new(0);
 
 /// The multiplier selected by startup settings, including the legacy environment override.
 pub fn ask_at_start(multiplier: u32) {
@@ -176,7 +176,13 @@ pub(crate) fn on() -> bool {
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation).
 pub(crate) fn presents() -> bool {
-    PRESENTS.load(Relaxed)
+    swap_chain_multiplier().is_some()
+}
+
+/// The multiplier configured on Intel's current swap chain, including while waiting for input.
+pub fn swap_chain_multiplier() -> Option<u32> {
+    let multiplier = SWAP_CHAIN_MULTIPLIER.load(Relaxed);
+    (multiplier != 0).then_some(multiplier)
 }
 
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
@@ -457,7 +463,7 @@ pub(crate) fn swap_chain(
         meter: Meter::new(),
     });
     SHOWN_EACH.store(0, Relaxed);
-    PRESENTS.store(true, Relaxed);
+    SWAP_CHAIN_MULTIPLIER.store(interpolated + 1, Relaxed);
     Some(swap_chain)
 }
 

@@ -121,7 +121,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "xess_fg", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
             ("look.section.latency", &["reflex", "antilag2"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
@@ -244,7 +244,9 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() && menu::active_xefg_value(s.opts[o].def.target).is_none() => {
+            Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted)))
+        }
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -446,6 +448,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::set_keyboard_driving(s, to != 0);
                 }
             }
+            Some(&Item::Opt(o)) if menu::active_xefg_value(s.opts[o].def.target).is_some() => {}
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
@@ -676,8 +679,16 @@ fn view(s: &State) -> View {
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
-                    match &opt.env {
-                        Some((text, _)) => Line::Row {
+                    match (menu::active_xefg_value(opt.def.target), &opt.env) {
+                        (Some(value), _) => Line::Row {
+                            label,
+                            values: vec![value.clone()],
+                            value,
+                            control: Control::Choice,
+                            dim: true,
+                            pending: false,
+                        },
+                        (None, Some((text, _))) => Line::Row {
                             label,
                             value: text.clone(),
                             values: vec![text.clone()],
@@ -685,7 +696,7 @@ fn view(s: &State) -> View {
                             dim: true,
                             pending: false,
                         },
-                        None => {
+                        (None, None) => {
                             let values: Vec<String> = std::iter::once(opt.display_text(None))
                                 .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
                                 .collect();
@@ -807,6 +818,15 @@ fn view(s: &State) -> View {
                 t("look.console.about").to_owned(),
                 vec![(console_words[0].clone(), !chosen), (console_words[1].clone(), chosen)],
                 notes,
+            )
+        }
+        Some(&Item::Opt(o)) if menu::active_xefg_value(s.opts[o].def.target).is_some() => {
+            let def = s.opts[o].def;
+            (
+                menu::setting_label(def).to_owned(),
+                menu::setting_about(def).to_owned(),
+                Vec::new(),
+                vec![larp_gpu::xefg::menu_status()],
             )
         }
         Some(&Item::Opt(o)) => {
