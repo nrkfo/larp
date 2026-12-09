@@ -1814,17 +1814,6 @@ pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
 }
 
-/// Drops all unused kept mip textures immediately under memory pressure.
-pub(crate) fn flush_kept() {
-    if crate::host::host_if_initialized().is_none() {
-        return;
-    }
-    let frame = crate::frame::current();
-    with_mips(|m| {
-        while m.store.drop_oldest(frame).is_some() {}
-    });
-}
-
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
 /// answered from the store is still read and detiled as before, and the
 /// hash of each piece it detiles is compared with the hash of what filled

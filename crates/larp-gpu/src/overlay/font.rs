@@ -342,7 +342,7 @@ mod windows_gdi {
         let count = units.len() as i32;
 
         // Font height slightly below cell height so ascenders/descenders fit cleanly.
-        let font_px = ((height_px as f32 * 0.82).round() as i32).max(8);
+        let font_px = ((height_px as f32 * 0.88).round() as i32).max(8);
 
         let info = BitmapInfo {
             header: BitmapInfoHeader {
@@ -378,14 +378,14 @@ mod windows_gdi {
                 return None;
             }
             let old_bmp = SelectObject(dc, bmp);
-            let mut font = CreateFontW(-font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
+            let font = CreateFontW(-font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
             if font.is_null() {
                 SelectObject(dc, old_bmp);
                 DeleteObject(bmp);
                 DeleteDC(dc);
                 return None;
             }
-            let mut old_font = SelectObject(dc, font);
+            let old_font = SelectObject(dc, font);
 
             let total = (width_px * height_px) as usize;
             std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, total);
@@ -394,19 +394,6 @@ mod windows_gdi {
 
             let mut extent = GdiSize { cx: 0, cy: 0 };
             GetTextExtentPoint32W(dc, units.as_ptr(), count, &mut extent);
-            if extent.cx > width_px as i32 && extent.cx > 0 {
-                let scaled = ((font_px as f32 * width_px as f32 / extent.cx as f32).floor() as i32).max(6);
-                if scaled < font_px {
-                    let narrower = CreateFontW(-scaled, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
-                    if !narrower.is_null() {
-                        SelectObject(dc, old_font);
-                        DeleteObject(font);
-                        font = narrower;
-                        old_font = SelectObject(dc, font);
-                        GetTextExtentPoint32W(dc, units.as_ptr(), count, &mut extent);
-                    }
-                }
-            }
             let x = ((width_px as i32 - extent.cx) / 2).max(0);
             let y = ((height_px as i32 - extent.cy) / 2).max(0);
             TextOutW(dc, x, y, units.as_ptr(), count);

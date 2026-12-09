@@ -215,6 +215,16 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader: translated"
                     ),
+                    // One of the title's known ones (#81): counted, and said in one line for all.
+                    Err(e) if known::harmless(self.stage, &self.hash, e) => {
+                        tracing::debug!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader: does not translate, its pipelines' draws are dropped (known, harmless, see #81)"
+                        );
+                        known::met();
+                    }
                     Err(e) => tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
@@ -561,9 +571,7 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
-        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
-    {
+    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let frame = crate::frame::current();
@@ -952,6 +960,7 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
+mod known;
 mod make;
 mod manifest;
 pub(crate) mod samplers;

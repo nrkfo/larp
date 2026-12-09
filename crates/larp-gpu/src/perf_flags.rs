@@ -58,22 +58,12 @@ pub(crate) fn opt_release_held() -> bool {
 }
 
 #[inline]
-pub(crate) fn opt_state_dedup() -> bool {
+pub(crate) fn opt_skip_untouched_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(
         &ON,
-        "LARP_OPT_STATE_DEDUP",
-        "redundant fixed-function/input/pipeline state dedup",
-    )
-}
-
-#[inline]
-pub(crate) fn opt_shadow_cache() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "LARP_OPT_SHADOW_CACHE",
-        "expanded lock-free TLS shadow cache",
+        "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+        "skip submitting untouched title command lists",
     )
 }
 

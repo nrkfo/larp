@@ -79,6 +79,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
+            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
+            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
@@ -123,10 +126,6 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.latency", &["reflex", "antilag2"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
-    ),
-    (
-        "look.tab.performance",
-        &[("look.section.world_draws", &["draw_scale", "crowd_density", "traffic_density"])],
     ),
 ];
 
@@ -1755,6 +1754,21 @@ mod tests {
     }
 
     #[test]
+    fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
+        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+        let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
+        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
+        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
+        for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "motion_blur"] {
+            assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
+            assert!(
+                LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),
+                "{key} has no row"
+            );
+        }
+    }
+
+    #[test]
     fn controls_tab_includes_keyboard_driving_toggle() {
         let controls = LAYOUT
             .iter()
@@ -1766,17 +1780,6 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
-    }
-
-    #[test]
-    fn performance_tab_includes_draw_and_density_sliders() {
-        let perf = LAYOUT
-            .iter()
-            .find(|(tab, _)| *tab == "look.tab.performance")
-            .expect("performance tab");
-        assert!(perf.1.iter().any(|(_, items)| items.contains(&"draw_scale")));
-        assert!(perf.1.iter().any(|(_, items)| items.contains(&"crowd_density")));
-        assert!(perf.1.iter().any(|(_, items)| items.contains(&"traffic_density")));
     }
 
     fn sample(ask_reset: bool) -> View {
