@@ -458,7 +458,30 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 col += cw;
                 continue;
             }
-            if c.is_ascii() {
+            let left_u = look.margin + col * CELL_W;
+            let (ux0, uy0) = (px(left_u), px(top));
+            let cell_w_px = px(cw * CELL_W).max(1);
+            let cell_h_px = px(GLYPH_H * big).max(1);
+            if let Some(mask) = font::rasterize_unicode(c, cell_w_px, cell_h_px, is_zh_tw) {
+                let x1 = (ux0 + cell_w_px).min(width);
+                let y1 = (uy0 + cell_h_px).min(height);
+                for y in uy0..y1 {
+                    let my = (y - uy0) as usize;
+                    for x in ux0..x1 {
+                        let mx = (x - ux0) as usize;
+                        let alpha = mask[my * cell_w_px as usize + mx];
+                        if alpha > 0 {
+                            let cover = f32::from(alpha) / 255.0;
+                            let at = (y * width + x) as usize;
+                            let under = pixels[at];
+                            pixels[at] = std::array::from_fn(|n| {
+                                (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round()
+                                    as u8
+                            });
+                        }
+                    }
+                }
+            } else if c.is_ascii() {
                 let glyph = font::glyph(c);
                 let left = look.margin + col * CELL_W + big;
                 // The picture's pixels for one of the glyph's.
@@ -486,31 +509,6 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                             pixels[at] = std::array::from_fn(|n| {
                                 (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
                             });
-                        }
-                    }
-                }
-            } else {
-                let left = look.margin + col * CELL_W;
-                let (x0, y0) = (px(left), px(top));
-                let cell_w_px = px(cw * CELL_W).max(1);
-                let cell_h_px = px(GLYPH_H * big).max(1);
-                if let Some(mask) = font::rasterize_unicode(c, cell_w_px, cell_h_px, is_zh_tw) {
-                    let x1 = (x0 + cell_w_px).min(width);
-                    let y1 = (y0 + cell_h_px).min(height);
-                    for y in y0..y1 {
-                        let my = (y - y0) as usize;
-                        for x in x0..x1 {
-                            let mx = (x - x0) as usize;
-                            let alpha = mask[my * cell_w_px as usize + mx];
-                            if alpha > 0 {
-                                let cover = f32::from(alpha) / 255.0;
-                                let at = (y * width + x) as usize;
-                                let under = pixels[at];
-                                pixels[at] = std::array::from_fn(|n| {
-                                    (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round()
-                                        as u8
-                                });
-                            }
                         }
                     }
                 }

@@ -84,14 +84,14 @@ impl Swallow {
     }
 }
 
-const COLUMNS: u16 = 76;
+const COLUMNS: u16 = 84;
 /// Options shown at once; the list scrolls past them.
 const VISIBLE: usize = 14;
 const LABEL_AT: u16 = 2;
-const VALUE_AT: u16 = 34;
-const WHEN_AT: u16 = 60;
+const VALUE_AT: u16 = 42;
+const WHEN_AT: u16 = 68;
 /// Rows of the selected option's description.
-const ABOUT_ROWS: usize = 2;
+const ABOUT_ROWS: usize = 3;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
