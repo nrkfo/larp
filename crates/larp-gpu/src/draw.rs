@@ -8272,27 +8272,7 @@ mod hud_scissors_reuse_tests {
 }
 
 #[inline]
-fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            x.TopLeftX.to_bits() == y.TopLeftX.to_bits()
-                && x.TopLeftY.to_bits() == y.TopLeftY.to_bits()
-                && x.Width.to_bits() == y.Width.to_bits()
-                && x.Height.to_bits() == y.Height.to_bits()
-                && x.MinDepth.to_bits() == y.MinDepth.to_bits()
-                && x.MaxDepth.to_bits() == y.MaxDepth.to_bits()
-        })
-}
-
-#[inline]
-fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom
-        })
-}
-
-#[inline]
+#[allow(dead_code)]
 fn blend_eq(a: Option<[f32; 4]>, b: Option<[f32; 4]>) -> bool {
     match (a, b) {
         (Some(x), Some(y)) => [0, 1, 2, 3].into_iter().all(|i| x[i].to_bits() == y[i].to_bits()),
@@ -8302,6 +8282,7 @@ fn blend_eq(a: Option<[f32; 4]>, b: Option<[f32; 4]>) -> bool {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn depth_bounds_eq(a: Option<[f32; 2]>, b: Option<[f32; 2]>) -> bool {
     match (a, b) {
         (Some(x), Some(y)) => x[0].to_bits() == y[0].to_bits() && x[1].to_bits() == y[1].to_bits(),
