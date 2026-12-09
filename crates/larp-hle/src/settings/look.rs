@@ -1599,8 +1599,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
-    let (lx0, lx1): (f32, f32) = (33.0, 970.0);
-    let arrow_right = 925.0;
+    let (lx0, lx1): (f32, f32) = (33.0, 1080.0);
+    let arrow_right = 1035.0;
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
@@ -1627,12 +1627,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 if picked {
                     c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
                 } else {
-                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
+                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(1060.0), geo.y(y1), WHITE, 0.18, false);
                 }
                 if *pending {
                     c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
                 }
-                let label = c.fitted(label, label_font, geo.s(520.0));
+                let label = c.fitted(label, label_font, geo.s(560.0));
                 c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
                 let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
                 draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
@@ -1651,7 +1651,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // More above or below: a thin light bar at the list's right, as long as the part shown.
     let total = content_end - top;
     if total > bottom - top + 0.5 {
-        let (bx0, bx1) = (geo.x(978.0), geo.x(985.0));
+        let (bx0, bx1) = (geo.x(1088.0), geo.x(1095.0));
         let shown = (bottom - top) / total;
         let t0 = top + (bottom - top) * (scroll / total);
         let t1 = (t0 + (bottom - top) * shown).min(bottom);
@@ -1660,9 +1660,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // The help on the right: the title level with the first heading, a pink line under it,
     // then the text 39 a line.
-    let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
+    let (hx0, hx1): (f32, f32) = (1145.0, 1869.0);
     let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
+    let fitted_title = c.fitted(&v.help_title, heading_font, geo.s(hx1 - hx0));
+    c.text(geo.x(hx0), geo.y(hy + 35.0), &fitted_title, heading_font, WHITE);
     c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
     hy += 109.0;
     let step = 39.0;
