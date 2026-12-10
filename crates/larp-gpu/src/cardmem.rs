@@ -231,8 +231,6 @@ static DYNAMIC_VRAM_ON: OnceLock<bool> = OnceLock::new();
 
 const HARD_OVER_BUDGET_HOLD: Duration = Duration::from_secs(2);
 const HARD_OVER_BUDGET_COOLDOWN: Duration = Duration::from_secs(4);
-const SOFT_OVER_TARGET_HOLD: Duration = Duration::from_secs(5);
-const SOFT_OVER_TARGET_COOLDOWN: Duration = Duration::from_secs(6);
 const RECOVERY_HOLD: Duration = Duration::from_secs(15);
 const RECOVERY_COOLDOWN: Duration = Duration::from_secs(10);
 const RECOVERY_MARGIN_MIN: u64 = 512 << 20;
@@ -244,7 +242,6 @@ const RECOVERY_MARGIN_MAX: u64 = 1024 << 20;
 struct DynamicGovernor {
     level: u32,
     over_budget_since: Option<Instant>,
-    over_target_since: Option<Instant>,
     under_recovery_since: Option<Instant>,
     last_change: Option<Instant>,
 }
@@ -254,7 +251,6 @@ impl DynamicGovernor {
         Self {
             level: 0,
             over_budget_since: None,
-            over_target_since: None,
             under_recovery_since: None,
             last_change: None,
         }
@@ -262,7 +258,6 @@ impl DynamicGovernor {
 
     fn reset_sustained(&mut self) {
         self.over_budget_since = None;
-        self.over_target_since = None;
         self.under_recovery_since = None;
     }
 
@@ -277,10 +272,8 @@ impl DynamicGovernor {
             return None;
         };
 
-        let target = f.target();
         if f.used > f.budget {
             self.under_recovery_since = None;
-            self.over_target_since.get_or_insert(now);
             let since = *self.over_budget_since.get_or_insert(now);
             if self.level < MOST_TEXTURE_DROP
                 && now.saturating_duration_since(since) >= HARD_OVER_BUDGET_HOLD
@@ -295,25 +288,7 @@ impl DynamicGovernor {
             return None;
         }
 
-        if f.used > target {
-            self.over_budget_since = None;
-            self.under_recovery_since = None;
-            let since = *self.over_target_since.get_or_insert(now);
-            if self.level < MOST_TEXTURE_DROP
-                && now.saturating_duration_since(since) >= SOFT_OVER_TARGET_HOLD
-                && self.cooldown_elapsed(now, SOFT_OVER_TARGET_COOLDOWN)
-            {
-                let old = self.level;
-                self.level += 1;
-                self.reset_sustained();
-                self.last_change = Some(now);
-                return Some((old, self.level, "sustained over VRAM target"));
-            }
-            return None;
-        }
-
         self.over_budget_since = None;
-        self.over_target_since = None;
         let recovery_margin = (f.budget / 6).clamp(RECOVERY_MARGIN_MIN, RECOVERY_MARGIN_MAX);
         if f.used.saturating_add(recovery_margin) <= f.budget {
             if self.level > 0 {

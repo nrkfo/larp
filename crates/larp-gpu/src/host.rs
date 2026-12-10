@@ -1311,7 +1311,6 @@ fn sweep() {
     let high_pressure = high_memory_pressure();
     crate::allocators::trim_free(if high_pressure { 4 } else { 16 });
     if high_pressure {
-        crate::mips::flush_kept();
         crate::descriptor::trim_ownerless(32_768);
     }
     crate::shadow::let_go_idle();

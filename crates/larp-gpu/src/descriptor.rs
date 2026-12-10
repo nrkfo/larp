@@ -827,7 +827,7 @@ fn ownerless_cap() -> usize {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
                 if crate::host::host_if_initialized().is_some_and(|h| h.is_amd()) {
-                    1 << 17
+                    1 << 19
                 } else {
                     1 << 20
                 }
