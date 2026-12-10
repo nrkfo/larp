@@ -2387,15 +2387,7 @@ pub(crate) fn present(
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;
     }
-    if queue_shown(host, swap_chain, shown, over, size, window, format, plain) {
-        return true;
-    }
-    if generated_each() != 0 || PACING.load(Relaxed) {
-        let waited = Instant::now();
-        drop(held(&SHOWING));
-        note_wait(2, waited.elapsed());
-    }
-    false
+    queue_shown(host, swap_chain, shown, over, size, window, format, plain)
 }
 
 #[allow(clippy::too_many_arguments)]
