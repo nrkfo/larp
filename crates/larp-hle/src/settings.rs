@@ -1711,10 +1711,10 @@ mod tests {
         assert!(half_pick.is_some() && boost_pick.is_some());
 
         let mut opts = vec![
-            Opt { def: draw_def, wanted: half_pick, running: half_pick, queued: None, title: None, env: None },
-            Opt { def: lod_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
-            Opt { def: grass_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
-            Opt { def: cull_def, wanted: None, running: None, queued: None, title: Some(0.0), env: None },
+            Opt { def: draw_def, wanted: half_pick, running: half_pick, queued: None, title: None, env: None, env_var: None },
+            Opt { def: lod_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None, env_var: None },
+            Opt { def: grass_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None, env_var: None },
+            Opt { def: cull_def, wanted: None, running: None, queued: None, title: Some(0.0), env: None, env_var: None },
         ];
 
         let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
