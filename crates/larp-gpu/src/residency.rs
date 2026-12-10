@@ -271,8 +271,8 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
     use super::{
-        Priority, counts, enabled_for_dedicated_vram, flag_setting, for_texture_flags, set_heap,
-        set_resource,
+        Priority, counts, enabled_for_dedicated_vram, flag_on, flag_setting, for_texture_flags,
+        set_heap, set_resource,
     };
 
     #[test]
