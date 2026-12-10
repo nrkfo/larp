@@ -228,12 +228,98 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
+
+const MIN_MAX_TEX_DIM: u32 = 64;
+
+fn parse_max_tex_dim(raw: &str) -> u32 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "off" | "none" | "unlimited" | "uncapped"
+        )
+    {
+        return 0;
+    }
+    trimmed
+        .parse::<u32>()
+        .ok()
+        .filter(|&v| v > 0)
+        .map_or(0, |v| v.max(MIN_MAX_TEX_DIM))
+}
+
+/// Optional streamed mip dimension ceiling (`LARP_MAX_TEX_DIM`, off by default).
+/// When enabled, requests that would load mips larger than this edge in pixels
+/// are clamped down the mip chain while skipping finer mip detiling.
+fn max_tex_dim() -> u32 {
+    static MAX: OnceLock<u32> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let cap = std::env::var("LARP_MAX_TEX_DIM")
+            .ok()
+            .map_or(0, |raw| parse_max_tex_dim(&raw));
+        if cap > 0 {
+            tracing::info!(
+                max_dim = cap,
+                "mip handles: opting into streamed mip dimension cap (LARP_MAX_TEX_DIM={cap})"
+            );
+        }
+        cap
+    })
+}
+
+/// Computes the clamped starting mip level for a texture when `max_dim > 0`.
+#[allow(clippy::too_many_arguments)]
+fn clamped_first_mip(
+    width: u32,
+    height: u32,
+    mips: u32,
+    requested_first: u32,
+    max_dim: u32,
+    cpu_read: bool,
+    shifted: bool,
+    is_3d: bool,
+) -> u32 {
+    if max_dim == 0 || cpu_read || shifted || is_3d || mips <= 1 {
+        return requested_first;
+    }
+    let mut first = requested_first.min(mips.saturating_sub(1));
+    while first + 1 < mips {
+        let w = width.checked_shr(first).unwrap_or(0).max(1);
+        let h = height.checked_shr(first).unwrap_or(0).max(1);
+        if w <= max_dim && h <= max_dim {
+            break;
+        }
+        first += 1;
+    }
+    first
+}
+
+fn effective_first(r: &Record, requested_first: u32) -> u32 {
+    let max_dim = max_tex_dim();
+    if max_dim == 0 {
+        return requested_first;
+    }
+    let Some(shape) = crate::texevents::handle_shape(&r.key, 0) else {
+        return requested_first;
+    };
+    let d = &shape.layout().desc;
+    clamped_first_mip(
+        d.width,
+        d.height,
+        d.mips,
+        requested_first,
+        max_dim,
+        r.range.cpu_read,
+        r.range.shifted,
+        d.dimension == larp_formats::texture::Dimension::Tex3d,
+    )
+}
 
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
@@ -633,9 +719,11 @@ pub fn hand_out(range: &Range) -> u64 {
         cpu_image: None,
         loaded: None,
     };
+    let first = effective_first(&record, range.first);
+    record.target = first;
     let mips = levels_of(&record);
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_change(&mut m.store, &mut record, first, (first, mips.max(first)));
         insert(m, record)
     })
 }
@@ -692,6 +780,7 @@ pub fn set_levels(handle: u64, first: u32) {
             return premise(kind, || format!("set_levels({handle:#x}, {first})"));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let first = effective_first(r, first);
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
         open_change(&mut m.store, r, first, (first, before.max(first)));
@@ -2816,5 +2905,35 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod max_tex_dim_tests {
+    use super::*;
+
+    #[test]
+    fn parse_max_tex_dim_accepts_numbers_and_disable_words() {
+        assert_eq!(parse_max_tex_dim(""), 0);
+        assert_eq!(parse_max_tex_dim("off"), 0);
+        assert_eq!(parse_max_tex_dim("0"), 0);
+        assert_eq!(parse_max_tex_dim("abc"), 0);
+        assert_eq!(parse_max_tex_dim("1"), MIN_MAX_TEX_DIM);
+        assert_eq!(parse_max_tex_dim(" 1024 "), 1024);
+        assert_eq!(parse_max_tex_dim("2048"), 2048);
+    }
+
+    #[test]
+    fn clamped_first_mip_respects_bounds_and_opt_out_cases() {
+        assert_eq!(clamped_first_mip(4096, 4096, 13, 0, 0, false, false, false), 0);
+        assert_eq!(clamped_first_mip(4096, 4096, 13, 0, 2048, false, false, false), 1);
+        assert_eq!(clamped_first_mip(4096, 2048, 13, 0, 1024, false, false, false), 2);
+        assert_eq!(clamped_first_mip(2048, 2048, 12, 0, 2048, false, false, false), 0);
+        assert_eq!(clamped_first_mip(4096, 4096, 13, 3, 2048, false, false, false), 3);
+        assert_eq!(clamped_first_mip(4096, 4096, 2, 0, 64, false, false, false), 1);
+        assert_eq!(clamped_first_mip(4096, 4096, 1, 0, 1024, false, false, false), 0);
+        assert_eq!(clamped_first_mip(4096, 4096, 13, 0, 1024, true, false, false), 0);
+        assert_eq!(clamped_first_mip(4096, 4096, 13, 0, 1024, false, true, false), 0);
+        assert_eq!(clamped_first_mip(4096, 4096, 13, 0, 1024, false, false, true), 0);
     }
 }
