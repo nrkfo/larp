@@ -1811,7 +1811,7 @@ impl Presenting {
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        let slots = if crate::fsrfg::proxy() && !over.is_empty() { 3 } else { 1 };
+        let slots = 1usize;
         let over_match = |p: &Pictures| p.made_for == key && p.generated.len() == count && p.over_for == over_for && p.over.len() == slots;
         if let Some(p) = self.pictures.as_ref().filter(|p| over_match(p)) {
             return Some(p.clone());

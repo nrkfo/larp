@@ -94,6 +94,10 @@ fn flag_setting(value: Option<&std::ffi::OsStr>) -> Option<bool> {
     })
 }
 
+fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    flag_setting(value).unwrap_or(true)
+}
+
 fn default_enabled_for_dedicated_vram(dedicated_vram_bytes: u64) -> bool {
     dedicated_vram_bytes >= MIN_DEFAULT_DEDICATED_VRAM_BYTES
 }
@@ -152,6 +156,12 @@ pub(crate) fn enabled() -> bool {
 /// 18 to 20 with the wait at 3 to 15 ms.
 pub(crate) fn alias_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(on) = ON.get() {
+        return *on;
+    }
+    if crate::host::host_if_initialized().is_none() {
+        return false;
+    }
     *ON.get_or_init(|| {
         let on = enabled() && flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
         tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
