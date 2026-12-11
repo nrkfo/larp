@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -614,6 +614,11 @@ struct Counts {
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
+    /// The bytes of the blobs in it now, and the most at once ([`room_for`]).
+    queue_bytes: AtomicU64,
+    queue_bytes_peak: AtomicU64,
+    /// Blobs not given to the writer, its queue full ([`room_for`]).
+    not_queued: AtomicU64,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -638,6 +643,9 @@ static COUNTS: Counts = Counts {
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
+    queue_bytes: AtomicU64::new(0),
+    queue_bytes_peak: AtomicU64::new(0),
+    not_queued: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -808,9 +816,50 @@ enum Job {
     Created,
 }
 
+/// The most bytes of blobs the writer holds before it has written them.
+const QUEUE_CAP: u64 = 256 << 20;
+
+/// Whether `len` more bytes would take a queue of `queued` past [`QUEUE_CAP`]; an empty queue
+/// takes any one blob.
+fn queue_full(queued: u64, len: u64) -> bool {
+    queued > 0 && queued.saturating_add(len) > QUEUE_CAP
+}
+
+/// Woken each time the writer has written an entry ([`forget`]).
+static ROOM: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+/// Whether a blob of `len` bytes may join the writer's queue. A pipeline worker waits for room
+/// up to 5 s, which also leaves the writer a core; any other thread (the title's, which a draw
+/// may wait on) never waits. Without room the blob is not kept: the next run compiles that
+/// pipeline again.
+fn room_for(len: u64) -> bool {
+    let full = || queue_full(COUNTS.queue_bytes.load(Relaxed), len);
+    if !full() {
+        return true;
+    }
+    if !super::make::on_worker() {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut guard = ROOM.0.lock().unwrap_or_else(|e| e.into_inner());
+    while full() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        guard = ROOM.1.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
+}
+
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    let len = blob.len() as u64;
+    if store.entries.is_some() && !room_for(len) {
+        COUNTS.not_queued.fetch_add(1, Relaxed);
+        return;
+    }
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
@@ -819,6 +868,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     };
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    COUNTS.queue_bytes_peak.fetch_max(COUNTS.queue_bytes.fetch_add(len, Relaxed) + len, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
@@ -828,6 +878,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
+        COUNTS.queue_bytes.fetch_sub(len, Relaxed);
     }
 }
 
@@ -842,13 +893,27 @@ pub(crate) fn queue_peak() -> u64 {
     COUNTS.queue_peak.load(Relaxed)
 }
 
+/// The writer's queue for the memory line: entries and MB in it now, the most MB at once, and
+/// the blobs not kept as it was full ([`room_for`]).
+pub(crate) fn save_queue() -> [u64; 4] {
+    [
+        COUNTS.queue.load(Relaxed),
+        COUNTS.queue_bytes.load(Relaxed) >> 20,
+        COUNTS.queue_bytes_peak.load(Relaxed) >> 20,
+        COUNTS.not_queued.load(Relaxed),
+    ]
+}
+
 /// Removes a completed job's blob if a later job has not replaced it.
 fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
     if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
         pending.remove(name);
     }
+    drop(pending);
     COUNTS.queue.fetch_sub(1, Relaxed);
+    COUNTS.queue_bytes.fetch_sub(blob.len() as u64, Relaxed);
+    ROOM.1.notify_all();
 }
 
 /// Sends `job` to the writer, started on first use; whether it went.
@@ -987,6 +1052,8 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queue_peak_mb = COUNTS.queue_bytes_peak.load(Relaxed) >> 20,
+        not_kept_queue_full = COUNTS.not_queued.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),

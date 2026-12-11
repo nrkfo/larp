@@ -667,7 +667,10 @@ pub(crate) fn after_present() {
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
     if r.enabled && status.frame_gen_result < 0 {
-        tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Relaxed) < 20 {
+            tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
+        }
         set_enabled(api, r, false);
         return;
     }

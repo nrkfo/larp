@@ -2763,6 +2763,11 @@ static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
 /// What each slot's worker is making. Never locked by the handler.
 static ACTIVE_JOBS: Mutex<Vec<Option<Arc<Pending>>>> = Mutex::new(Vec::new());
 
+/// Whether this thread is one of the pipeline workers (not the title's own).
+pub(super) fn on_worker() -> bool {
+    WORKER_SLOT.try_with(|s| s.get() != usize::MAX).unwrap_or(false)
+}
+
 thread_local! {
     /// This worker's slot (`usize::MAX`: none).
     static WORKER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
