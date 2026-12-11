@@ -1721,6 +1721,7 @@ mod tests {
             queued: None,
             title: None,
             env: None,
+            env_var: None,
         }
     }
 
@@ -2213,7 +2214,7 @@ mod tests {
 
     #[test]
     fn effective_draw_scale_respects_user_base_and_clamps() {
-        let draw_def = find("draw_scale");
+        let draw_def = SETTINGS.iter().find(|s| s.key == "draw_scale").expect("draw_scale");
         let pick_75 = draw_def.choices.iter().position(|c| (c.value - 0.75).abs() < 1e-6);
         let opts_default = vec![Opt {
             def: draw_def,
