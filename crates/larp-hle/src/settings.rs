@@ -1289,8 +1289,11 @@ impl AutoLodGovernor {
             self.ema_ms * (1.0 - AUTO_LOD_EMA_ALPHA) + dt_ms * AUTO_LOD_EMA_ALPHA
         };
         let target_ms = 1000.0 / target_fps;
-        let down_ms = target_ms * 0.96;
-        let up_ms = target_ms * 0.80;
+        // Tolerate an exact frame-rate cap (e.g. 33.33 ms at a 30 FPS lock):
+        // step down only on a sustained drop (>8% over budget, ~36 ms at 30 FPS),
+        // and recover once frame pacing returns within 2.5% of target (~34.2 ms).
+        let down_ms = target_ms * 1.08;
+        let up_ms = target_ms * 1.025;
 
         if self.ema_ms > down_ms {
             self.fast_since = None;
@@ -2180,10 +2183,15 @@ mod tests {
         let mut t = Instant::now();
         // Prime first sample.
         assert_eq!(gov.observe(t, 30.0), None);
-        // Feed 36 ms frames (~27.8 FPS, > 32 ms down threshold) for ~2 s.
+        // Steady 30 FPS cap (33.33 ms) must never trigger a false LOD drop.
+        for _ in 0..300 {
+            t += Duration::from_micros(33_333);
+            assert_eq!(gov.observe(t, 30.0), None);
+        }
+        // Feed 39 ms frames (~25.6 FPS, > 36 ms down threshold) for ~2.5 s.
         let mut lowered = None;
-        for _ in 0..60 {
-            t += Duration::from_millis(36);
+        for _ in 0..80 {
+            t += Duration::from_millis(39);
             if let Some(m) = gov.observe(t, 30.0) {
                 lowered = Some(m);
                 break;
@@ -2191,10 +2199,10 @@ mod tests {
         }
         assert_eq!(lowered, Some(0.80));
 
-        // Feed fast 22 ms frames (~45 FPS, < 26.6 ms up threshold) for ~10 s.
+        // Return to steady 30 FPS cap (33.33 ms, < 34.17 ms up threshold) for ~12 s.
         let mut recovered = None;
-        for _ in 0..500 {
-            t += Duration::from_millis(22);
+        for _ in 0..400 {
+            t += Duration::from_micros(33_333);
             if let Some(m) = gov.observe(t, 30.0) {
                 recovered = Some(m);
                 break;
