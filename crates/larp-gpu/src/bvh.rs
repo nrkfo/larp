@@ -30,11 +30,6 @@ pub(crate) fn hooked() -> bool {
     HOOKED.load(Ordering::Relaxed)
 }
 
-/// Disables host ray tracing before the RT positions pool or BVH arena is allocated.
-pub fn set_rt_disabled(disabled: bool) {
-    crate::rt::set_disabled(disabled);
-}
-
 /// Reads a `T` of title memory at `at` (any title address); None if it is
 /// not readable.
 fn read<T: Copy + Default>(at: u64) -> Option<T> {

@@ -64,22 +64,6 @@ unsafe extern "C" {
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
-const BLOCK_AMD_8GB: u64 = 32 << 20;
-
-/// Effective D3D12MA pool block size: 32 MiB on <= 9 GiB AMD GPUs to reduce
-/// heap fragmentation and free empty blocks sooner, 64 MiB otherwise.
-pub(crate) fn block_bytes() -> u64 {
-    static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        if crate::host::host_if_initialized()
-            .is_some_and(|h| h.is_amd() && h.adapter_memory() > 0 && h.adapter_memory() <= (9 << 30))
-        {
-            BLOCK_AMD_8GB
-        } else {
-            BLOCK
-        }
-    })
-}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -94,7 +78,6 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
-            let block = block_bytes();
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
@@ -102,7 +85,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -111,7 +94,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        block >> 20
+                        BLOCK >> 20
                     );
                     Some(allocator)
                 }

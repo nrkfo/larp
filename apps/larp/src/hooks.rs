@@ -341,13 +341,35 @@ mod ui_pool_tests {
     }
 }
 
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::ALIAS_PAGES;
+
+    #[test]
+    fn alias_pool_count_survives_the_titles_32_bit_shift() {
+        // The page allocation does `mov ecx, count; shl ecx, 16` and then
+        // asks for `(bytes + 0xFFFF) >> 16` pages: the count must come back.
+        let bytes = ALIAS_PAGES.checked_mul(1 << 16).expect("count fits the title's 32-bit bytes");
+        assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, u64::from(ALIAS_PAGES));
+        // The most bytes of aliased resources at one step seen on Series X
+        // at 3840x2160 with every quality option at ultra (#4585).
+        assert!(u64::from(ALIAS_PAGES) << 16 >= 0x975D_0000);
+    }
+}
+
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// The alias pool's pages given to the title in place of the console's:
+/// the most the title's count holds, since its page allocation turns the
+/// count into bytes with a 32-bit `shl 16` (4 GiB less one page). The
+/// pages are a reserved section never committed (`larp_hle`
+/// `alias_pool_pages`), so the count costs addresses, not memory. 2 GiB
+/// was not enough for Series X at 3840x2160 with every quality option at
+/// ultra: the placer (`+0x2473E20`) wanted 0x975D0000 bytes and broke at
+/// `+0x2473E88` on every start (#4585).
+const ALIAS_PAGES: u32 = 0xFFFF;
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -1267,12 +1289,20 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_game_state_ingame_tick_q(state)`: the function,
-/// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// In place of `frame_game_state_ingame_tick_q(state)`: the driver's Anti-Lag
+/// 2 update just before the tick reads the pad (`larp_gpu::antilag`), then
+/// the driver's sleep with the start of a frame's simulation and that
+/// simulation's end (`larp_gpu::reflex`).
+///
+/// Anti-Lag 2 goes first, as the SDK asks for its `Update` immediately
+/// before the input is read. The two are never on together on one card (a
+/// card has NVAPI's driver or AMD's, not both), but the order stays fixed
+/// for the day one does.
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    #[cfg(windows)]
+    larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -1372,6 +1402,9 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
+    // Lists written down (`LARP_DEFER_LISTS`): what was recorded so far is
+    // translated first, and nothing is while the table is rewritten.
+    let _drained = larp_hle::thin_drain();
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -2532,6 +2565,71 @@ pub fn first_person(blake3_hex: &str, base: usize) {
         Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
     }
+}
+
+static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+
+static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+
+macro_rules! pop_density_hook {
+    ($name:ident, $orig:ident, $scale:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "sub rsp, 0x20",
+                "call qword ptr [rip + {orig}]",
+                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
+                "add rsp, 0x20",
+                "popfq",
+                "ret",
+                orig = sym $orig,
+                scale = sym $scale,
+            )
+        }
+    };
+}
+
+pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
+pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
+pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
+pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
+pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
+
+/// Detours the title's population density getters in the image at `base` so
+/// the crowd and traffic density sliders adjust ambient spawns live.
+pub fn population(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
+        tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
+        larp_hle::population::mark_hooked(false);
+        return;
+    };
+    larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+    let specs: [(&str, &larp_game::hooks::Function, usize, &AtomicUsize); 5] = [
+        ("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
+        ("ped density", &p.ped_density, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
+        ("ped scenario density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &ORIG_PED_SCENARIO_DENSITY),
+        ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
+        ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
+    ];
+    let mut ok = true;
+    for (name, f, hook, slot) in specs {
+        // SAFETY: exact verified prologues in mapped image `base` before title execution starts.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x}", f.rva),
+            Err(e) => {
+                ok = false;
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+            }
+        }
+    }
+    larp_hle::population::mark_hooked(ok);
 }
 
 /// Mip streaming's decisions as they were, for the diagnostics counts

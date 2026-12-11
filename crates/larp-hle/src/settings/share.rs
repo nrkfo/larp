@@ -378,11 +378,11 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     let mut restart = false;
     for (i, pick) in std::mem::take(&mut plan.settings) {
         let key = SETTINGS[i].key;
-        if let Some(var) = s.opts[i].def.env.filter(|_| s.opts[i].env.is_some()) {
+        if let Some(var) = s.opts[i].fixed_by() {
             plan.skipped.push((format!("{SETTINGS_SECTION}.{key}"), format!("fixed by {var} in the environment")));
             continue;
         }
-        if s.opts[i].wanted != pick && matches!(s.opts[i].when(s.live), When::Start(_)) {
+        if s.opts[i].wanted != pick && matches!(super::when_of(s, i, pick), When::Start(_)) {
             restart = true;
         }
         menu::change(s, i, pick);
@@ -878,7 +878,7 @@ mod tests {
             file: super::super::file::File::parse(&super::super::file::default_text()),
             opts: SETTINGS
                 .iter()
-                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None, env_var: None })
                 .collect(),
             menu: Default::default(),
             manager: None,

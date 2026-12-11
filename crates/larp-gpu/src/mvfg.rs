@@ -36,7 +36,7 @@ pub(crate) const MOST: u32 = 5;
 /// Pyramid levels below the render size (7 textures in all).
 const LEVELS: usize = 6;
 
-/// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys), u2-u8 (the levels),
+/// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys: score and winning source index), u2-u8 (the levels),
 /// u9 (the output).
 const TABLE: u32 = 16;
 const SRVS: u32 = 6;
@@ -56,7 +56,23 @@ const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
-const PASSES: usize = 8;
+const TIE: usize = 8;
+const PASSES: usize = 9;
+
+/// Two `u32` elements per render texel (`[score, tie_src_idx]`).
+fn key_buffer_elements(render: [u32; 2]) -> u64 {
+    u64::from(render[0].max(1)) * u64::from(render[1].max(1)) * 2
+}
+
+/// Active mip dimensions at `level` for a frame of size `render`.
+fn active_mip_size(render: [u32; 2], level: u32) -> [u32; 2] {
+    let r = [render[0].max(1), render[1].max(1)];
+    if level == 0 {
+        return r;
+    }
+    let step = 1u32 << level;
+    [r[0].div_ceil(step).max(1), r[1].div_ceil(step).max(1)]
+}
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
@@ -345,7 +361,7 @@ impl Context {
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
-        let elements = u64::from(render[0].max(1)) * u64::from(render[1].max(1));
+        let elements = key_buffer_elements(render);
         let keys_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: elements * 4,
@@ -361,11 +377,8 @@ impl Context {
         let keys = make_resource(&keys_desc, state, "the scatter keys")?;
         let mut levels = Vec::with_capacity(LEVELS + 1);
         let mut level_size = Vec::with_capacity(LEVELS + 1);
-        let mut s = render;
         for l in 0..=LEVELS {
-            if l > 0 {
-                s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
-            }
+            let s = active_mip_size(render, l as u32);
             levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "a motion level")?);
             level_size.push(s);
         }
@@ -503,7 +516,7 @@ impl Context {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: self.render[0].max(1) * self.render[1].max(1),
+                        NumElements: u32::try_from(key_buffer_elements(self.render)).unwrap_or(u32::MAX),
                         ..Default::default()
                     },
                 },
@@ -540,22 +553,23 @@ impl Context {
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
             if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
+                dispatch(PREP, tables[0], &base, base.rsz);
             }
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
+                    dispatch(CLEAR, table, &c, self.level_size[0]);
+                    dispatch(KEYS, table, &c, base.rsz);
+                    dispatch(TIE, table, &c, base.rsz);
+                    dispatch(SCATTER, table, &c, base.rsz);
                     for l in 0..LEVELS {
                         c.level = l as u32;
                         dispatch(DOWN, table, &c, self.level_size[l + 1]);
                     }
                     for l in (0..LEVELS).rev() {
                         c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
+                        dispatch(UP, table, &c, active_mip_size(base.rsz, l as u32));
                     }
                     c.level = 0;
                 }
@@ -671,4 +685,213 @@ pub(crate) fn interface(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LEVELS, SOURCE, active_mip_size, key_buffer_elements};
+
+    /// Mirrors `mvfg.hlsl` `PASS == 2/8/3` key/tie calculation.
+    fn scatter_score_and_tie(o: [u32; 2], rsz: [u32; 2], vxy: [f32; 2], vz: f32) -> (u32, u32) {
+        let len = (vxy[0] * vxy[0] + vxy[1] * vxy[1]).sqrt();
+        let inv_speed = 255u32 - len.clamp(0.0, 255.0) as u32;
+        let band = if vz > 0.0 {
+            let q = ((vz.log2() + 40.0) * 3.8018).floor().clamp(0.0, 159.0) as u32;
+            q + 2
+        } else {
+            1
+        };
+        let key = (band << 8) | inv_speed;
+        let tie = o[1] * rsz[0] + o[0] + 1;
+        (key, tie)
+    }
+
+    /// Mirrors `mvfg.hlsl` `mA(q)` coordinate clamp and A/B resolution scaling.
+    fn sample_m_a(q: [i32; 2], rsz: [u32; 2], rsz_a: [u32; 2], mv_a: impl Fn([u32; 2]) -> [f32; 2]) -> [f32; 2] {
+        let clamped = [
+            q[0].clamp(0, rsz_a[0].max(1) as i32 - 1) as u32,
+            q[1].clamp(0, rsz_a[1].max(1) as i32 - 1) as u32,
+        ];
+        let m = mv_a(clamped);
+        if rsz_a == rsz {
+            m
+        } else {
+            [
+                m[0] * (rsz[0] as f32 / rsz_a[0].max(1) as f32),
+                m[1] * (rsz[1] as f32 / rsz_a[1].max(1) as f32),
+            ]
+        }
+    }
+
+    #[test]
+    fn scatter_tie_break_is_collision_free_across_256_px_offsets() {
+        for rsz in [[1920, 1080], [3840, 2160], [7680, 4320]] {
+            // Four source texels separated by 256 on X, Y, and both axes —
+            // previously colliding on `(o.y & 0xFF) << 8 | (o.x & 0xFF)` —
+            // with identical depth band and motion magnitude.
+            let candidates = [
+                ([120, 96], [260.0f32, 260.0]),
+                ([120 + 256, 96], [4.0, 367.67]),
+                ([120, 96 + 256], [367.67, 4.0]),
+                ([120 + 256, 96 + 256], [-260.0, -260.0]),
+            ];
+            let vz = 0.25f32;
+            let scored: Vec<_> = candidates
+                .iter()
+                .map(|&(o, vxy)| (o, scatter_score_and_tie(o, rsz, vxy, vz)))
+                .collect();
+
+            // Scores tie on band and inv_speed; linear tie indices are all nonzero and unique.
+            let first_key = scored[0].1.0;
+            assert!(first_key > 0);
+            for &(_, (key, tie)) in &scored {
+                assert_eq!(key, first_key);
+                assert!(tie >= 1);
+            }
+            let ties: std::collections::HashSet<u32> = scored.iter().map(|&(_, (_, tie))| tie).collect();
+            assert_eq!(ties.len(), candidates.len());
+
+            // Simulate PASS 2 (InterlockedMax key), PASS 8 (InterlockedMax tie), PASS 3 (single writer)
+            // in forward and reverse thread order: the same single writer wins deterministically.
+            let run_passes = |order: &[usize]| -> Vec<[u32; 2]> {
+                let mut key_slot = 0u32;
+                let mut tie_slot = 0u32;
+                for &idx in order {
+                    key_slot = key_slot.max(scored[idx].1.0);
+                }
+                for &idx in order {
+                    if scored[idx].1.0 == key_slot {
+                        tie_slot = tie_slot.max(scored[idx].1.1);
+                    }
+                }
+                order
+                    .iter()
+                    .filter(|&&idx| scored[idx].1.0 == key_slot && scored[idx].1.1 == tie_slot)
+                    .map(|&idx| scored[idx].0)
+                    .collect()
+            };
+
+            let fwd = run_passes(&[0, 1, 2, 3]);
+            let rev = run_passes(&[3, 2, 1, 0]);
+            assert_eq!(fwd, vec![[120 + 256, 96 + 256]]);
+            assert_eq!(rev, fwd);
+
+            // Key buffer fits two u32 slots per texel within u32 bounds up to 8K.
+            assert!(key_buffer_elements(rsz) == u64::from(rsz[0]) * u64::from(rsz[1]) * 2);
+            assert!(u32::try_from(key_buffer_elements(rsz)).is_ok());
+        }
+    }
+
+    #[test]
+    fn scatter_key_orders_sky_below_depth_and_slower_motion_first() {
+        let rsz = [1920, 1080];
+        let (sky_fast, _) = scatter_score_and_tie([0, 0], rsz, [100.0, 0.0], 0.0);
+        let (sky_slow, _) = scatter_score_and_tie([1, 0], rsz, [2.0, 0.0], 0.0);
+        let (far_obj, _) = scatter_score_and_tie([2, 0], rsz, [100.0, 0.0], 1e-6);
+        let (near_fast, _) = scatter_score_and_tie([3, 0], rsz, [64.0, 0.0], 0.5);
+        let (near_slow, _) = scatter_score_and_tie([4, 0], rsz, [1.0, 0.0], 0.5);
+
+        assert!(sky_fast > 0);
+        assert!(sky_slow > sky_fast);
+        assert!(far_obj > sky_slow);
+        assert!(near_fast > far_obj);
+        assert!(near_slow > near_fast);
+        // Extreme motion / depth values stay bounded without overflowing band or inv_speed.
+        let (huge_mv_key, _) = scatter_score_and_tie([5, 0], rsz, [1e20, 0.0], 0.5);
+        let (near_max_key, _) = scatter_score_and_tie([6, 0], rsz, [0.0, 0.0], 1e20);
+        assert!(huge_mv_key >= 256);
+        assert!(near_max_key >= near_slow);
+    }
+
+    #[test]
+    fn unequal_a_b_dimensions_rescale_and_clamp_edge_texels() {
+        let rsz_b = [1920, 1080];
+        let rsz_a = [1280, 720];
+        // Motion in frame A is 10x6 px in 720p space -> 15x9 px in 1080p space.
+        let scaled = sample_m_a([1279, 719], rsz_b, rsz_a, |q| {
+            assert_eq!(q, [1279, 719]);
+            [10.0, -6.0]
+        });
+        assert!((scaled[0] - 15.0).abs() < 1e-5);
+        assert!((scaled[1] + 9.0).abs() < 1e-5);
+
+        // Shrinking from 1080p in A to 720p in B scales vectors down to 720p space.
+        let shrunk = sample_m_a([1919, 1079], rsz_a, rsz_b, |q| {
+            assert_eq!(q, [1919, 1079]);
+            [15.0, -9.0]
+        });
+        assert!((shrunk[0] - 10.0).abs() < 1e-5);
+        assert!((shrunk[1] + 6.0).abs() < 1e-5);
+
+        // Out-of-bounds edge coordinates clamp cleanly to [0, rszA - 1].
+        let clamped_neg = sample_m_a([-5, -3], rsz_b, rsz_a, |q| {
+            assert_eq!(q, [0, 0]);
+            [2.0, 4.0]
+        });
+        assert!((clamped_neg[0] - 3.0).abs() < 1e-5);
+        assert!((clamped_neg[1] - 6.0).abs() < 1e-5);
+
+        let clamped_over = sample_m_a([1500, 900], rsz_b, rsz_a, |q| {
+            assert_eq!(q, [1279, 719]);
+            [4.0, 2.0]
+        });
+        assert!((clamped_over[0] - 6.0).abs() < 1e-5);
+        assert!((clamped_over[1] - 3.0).abs() < 1e-5);
+
+        // Equal dimensions preserve the vector identically.
+        let same = sample_m_a([1919, 1079], rsz_b, rsz_b, |_| [7.25, -3.5]);
+        assert_eq!(same, [7.25, -3.5]);
+    }
+
+    #[test]
+    fn active_pyramid_bounds_clear_tails_and_clamp_edge_texels() {
+        // Context allocated for 2560x1440, current frame renders at odd 1919x1079.
+        let alloc = [2560, 1440];
+        let active = [1919, 1079];
+        assert_eq!(active_mip_size(alloc, 0), [2560, 1440]);
+        assert_eq!(active_mip_size(active, 0), [1919, 1079]);
+        assert_eq!(active_mip_size(active, 1), [960, 540]);
+
+        // CLEAR covers full allocated level 0 while keys writes are bounded by active rsz.
+        let clear_extent = active_mip_size(alloc, 0);
+        let mut keys_written = 0u64;
+        let mut cleared_level0 = 0u64;
+        for y in 0..clear_extent[1] {
+            for x in 0..clear_extent[0] {
+                cleared_level0 += 1;
+                if x < active[0] && y < active[1] {
+                    keys_written += 1;
+                }
+            }
+        }
+        assert_eq!(cleared_level0, 2560 * 1440);
+        assert_eq!(keys_written, 1919 * 1079);
+        let max_active_slot = ((active[1] - 1) * active[0] + (active[0] - 1)) * 2;
+        assert!(u64::from(max_active_slot + 1) < key_buffer_elements(alloc));
+
+        // DOWN + UP across all mip levels clear tails, bound child reads, and clamp parent reads down to 1x1.
+        for active_case in [active, [1, 1]] {
+            for l in 0..LEVELS as u32 {
+                let fine = active_mip_size(active_case, l);
+                let parent = active_mip_size(active_case, l + 1);
+                let alloc_dst = active_mip_size(alloc, l + 1);
+                assert!(parent[0] <= alloc_dst[0] && parent[1] <= alloc_dst[1]);
+                for j in 0..4u32 {
+                    let q = [(parent[0] - 1) * 2 + (j & 1), (parent[1] - 1) * 2 + (j >> 1)];
+                    let in_bounds = q[0] < fine[0] && q[1] < fine[1];
+                    if j == 0 {
+                        assert!(in_bounds);
+                    }
+                }
+                let max_edge = [fine[0] - 1, fine[1] - 1];
+                let mapped = [(max_edge[0] / 2).min(parent[0] - 1), (max_edge[1] / 2).min(parent[1] - 1)];
+                assert!(mapped[0] < parent[0] && mapped[1] < parent[1]);
+            }
+        }
+
+        // Shader uses two-slot keys and does not wrap ties at 8 bits.
+        assert!(!SOURCE.contains("& 0xFFu"));
+        assert!(SOURCE.contains("keys[slot + 1u] == tie"));
+        assert!(SOURCE.contains("keys[(uint(r.y) * rsz.x + uint(r.x)) * 2u] == 0u"));
+    }
 }

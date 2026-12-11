@@ -342,20 +342,6 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
-const WINDOW_MAPPED_MOST_AMD_8GB: u64 = 1536 << 20;
-
-fn window_mapped_most() -> u64 {
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
-        if crate::host::host_if_initialized()
-            .is_some_and(|h| h.is_amd() && h.adapter_memory() > 0 && h.adapter_memory() <= (9 << 30))
-        {
-            WINDOW_MAPPED_MOST_AMD_8GB
-        } else {
-            WINDOW_MAPPED_MOST
-        }
-    })
-}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -419,7 +405,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -1628,14 +1614,7 @@ pub(crate) fn let_go_idle() {
         // With the card's memory at its target, a window whose copy is in
         // it goes after the shortest wait, whatever the PC's memory says.
         let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let amd_8gb = crate::cardmem::figures().is_some_and(|f| crate::cardmem::is_amd_constrained(f.budget));
-        let vram_idle_ms = if vram_tight {
-            if amd_8gb { idle_ms.min(500) } else { idle_ms.min(2_000) }
-        } else if amd_8gb {
-            idle_ms.min(5_000)
-        } else {
-            idle_ms
-        };
+        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -1718,7 +1697,7 @@ pub(crate) fn memory_line() {
     let waiting = crate::host::retired_waiting();
     tracing::info!(
         "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
-         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
+         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}{}",
         crate::host::private_resident() >> 20,
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
@@ -1726,6 +1705,7 @@ pub(crate) fn memory_line() {
         kept >> 20,
         started.saturating_sub(finished),
         waiting,
+        crate::host::commit_fields(crate::host::private_bytes(), crate::host::system_commit()),
     );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
@@ -2067,7 +2047,8 @@ impl Shadow {
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+            None => crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset))))
+                .or_else(|| host()?.owned_title_buffer(size, None))?,
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2232,7 +2213,8 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let buffer = crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
+            .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -3502,8 +3484,14 @@ impl Found {
     }
 }
 
-/// Answers a thread keeps at a time.
-const KEPT: usize = 4;
+/// Maximum answers a thread keeps at a time when `opt_shadow_cache` is enabled.
+fn kept_cap() -> usize {
+    if crate::perf_flags::opt_shadow_cache() {
+        16
+    } else {
+        4
+    }
+}
 
 thread_local! {
     /// The thread's kept answers and the place of the next one.
@@ -3536,28 +3524,47 @@ pub(crate) fn kept_report(frames: f64) {
 }
 
 /// `f` of the copy a kept answer of the calling thread gives for `[address,
-/// end)`, if one does.
+/// end)`, if one does; also prunes expired entries cleanly when present.
 fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
-    })
+    let mut needs_prune = false;
+    let hit = KEPT_ANSWERS.with_borrow(|(kept, _)| {
+        for k in kept {
+            if k.opened != opened {
+                needs_prune = true;
+            } else if k.from <= address && address < k.until && end <= k.end {
+                return Some(f(&k.copy));
+            }
+        }
+        None
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    if needs_prune {
+        KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+            kept.retain(|k| k.opened == opened);
+        });
+    }
+    None
 }
 
 /// The calling thread keeps `answer`, and lets go the answers the table's
 /// change has ended, with their copies; with none ended and no place free,
 /// in the place of the oldest.
 fn keep(answer: Kept) {
+    let cap = kept_cap();
     KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
         kept.retain(|k| k.opened == answer.opened);
-        if kept.len() < KEPT {
+        if kept.len() > cap {
+            kept.truncate(cap);
+        }
+        if kept.len() < cap {
             kept.push(answer);
         } else {
-            *next %= KEPT;
+            *next %= cap;
             kept[*next] = answer;
-            *next = (*next + 1) % KEPT;
+            *next = (*next + 1) % cap;
         }
     });
 }
@@ -4079,21 +4086,17 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
-    // The fed heap, asked about by the thread before, the table as it was
-    // then: the same copy, with no lock taken.
+    // Buffers asked about by the thread before while the table has not
+    // changed: the same copy, with no lock taken.
     if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
-        #[cfg(feature = "diagnostics")]
-        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        if copy.fed {
+            #[cfg(feature = "diagnostics")]
+            KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        } else {
+            note_small(&copy);
+        }
         return Some(Found::Kept(copy));
     }
-    // Not answered: the answers the table's change has ended go, with
-    // their copies, whatever this ask finds.
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
     lookup(address, len, end).map(Found::Shared)
 }
 
@@ -4200,26 +4203,26 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
         .min_by_key(|&(start, end)| (start, std::cmp::Reverse(end)))
 }
 
-/// [`holding`], with the span of addresses whose asks ending at or below
-/// the holder's end find the same holder while the table is as it is
-/// ([`Kept`]): from the start of the first buffer at or below `address`, or
-/// the furthest end of the buffers passed over if that is higher, up to the
-/// start of the next buffer above `address`.
-fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+/// First downward [`Buffers`] entry holding `[address, end)`, returning its
+/// key, lower bound `from`, and `&Entry` in a single `BTreeMap` lookup.
+fn holding_entry<'a>(map: &'a Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, &'a Entry)> {
     let mut from = None;
     let mut passed = 0;
     for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
         let from = *from.get_or_insert(k.0);
         if e.end >= end {
-            let until = map
-                .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
-                .next()
-                .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, from.max(passed), until));
+            return Some((*k, from.max(passed), e));
         }
         passed = passed.max(e.end);
     }
     None
+}
+
+/// Exclusive upper bound (`until`) past `address` above which another buffer starts.
+fn holding_until(map: &Buffers, address: u64) -> u64 {
+    map.range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+        .next()
+        .map_or(u64::MAX, |(k, _)| k.0)
 }
 
 /// The bytes from `base` a buffer view described as `[base, base + width)`
@@ -4506,17 +4509,22 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // to make is decided there.
         let (key, seen, plan) = {
             let map = buffers();
-            let Some((key, from, until)) = holding_span(&map, address, end) else {
+            let Some((key, from, entry)) = holding_entry(&map, address, end) else {
                 return missed(map, address, end, len);
             };
-            let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
-                    #[cfg(feature = "diagnostics")]
-                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                // Static/fed/owned/mirrored entries without a buffer object stand
+                // until `BUFFERS` is opened (`OPENED` bumps); keep them in TLS so
+                // repeated lookups avoid the global read lock.
+                let cache_entry = entry.object.is_none()
+                    && !shadow.window
+                    && (shadow.fed || crate::perf_flags::opt_shadow_cache());
+                if cache_entry {
+                    if shadow.fed {
+                        #[cfg(feature = "diagnostics")]
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    let until = holding_until(&map, address);
                     keep(Kept {
                         opened: OPENED.load(Ordering::Acquire),
                         from,

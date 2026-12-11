@@ -27,7 +27,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -154,11 +154,12 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let seeks = seek_penalty(&file);
+    tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
     put(out, file)
 }
 
@@ -284,9 +285,110 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Handles the workers read through, reopened from `file` and given
+    /// back after each read. A synchronous handle runs one read at a time,
+    /// so workers sharing `file` would wait for each other's reads.
+    readers: Mutex<Vec<std::fs::File>>,
+    /// No more handles are opened: `file` is on a drive that seeks (or one
+    /// the host can't tell), or the host refused to reopen it. Reads that
+    /// find `readers` empty go through `file`, one at a time as before.
+    no_readers: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+}
+
+impl File {
+    /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
+    /// host can't tell). Reads go side by side only where it's known not to.
+    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
+        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+    }
+
+    /// A handle of its own for one read: a returned one, else `file`
+    /// reopened (`None` if the host refuses; read through `file` then).
+    fn reader(&self) -> Option<std::fs::File> {
+        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        if self.no_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: `file` is an open handle; the new one is ours alone.
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            if !self.no_readers.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: reopening a file failed");
+            }
+            return None;
+        }
+        // SAFETY: a handle we just opened and nobody else owns.
+        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+}
+
+/// Whether the drive under `file` pays for seeks (a spinning disk), where
+/// reads side by side could cost more seeks than they save. `None` if the
+/// host can't tell.
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+        StorageDeviceSeekPenaltyProperty,
+    };
+    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: `path` holds `path.len()` characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID)
+        } as usize;
+        match n {
+            0 => return None,
+            n if n >= path.len() => path.resize(n + 1, 0),
+            n => break path.truncate(n),
+        }
+    }
+    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
+    path.truncate(end);
+    path.push(0);
+    // SAFETY: a NUL-terminated path; no access is asked, only queries.
+    let handle = unsafe {
+        CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
+    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: both buffers are the sizes passed; the call is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -372,6 +474,41 @@ struct BlockedWinner {
     bypasses: usize,
 }
 
+/// The most file bytes one merged read covers ([`Lanes::start_merged`]).
+const MERGE_MAX: u64 = 4 << 20;
+/// A gap between two reads of a file that one read still spans: reading a few unused bytes costs
+/// a SATA disk less than another request.
+const MERGE_GAP: u64 = 64 << 10;
+
+/// Whether `next` continues `last`: both read the same file, `next` starting at most
+/// [`MERGE_GAP`] past where `last` ends.
+fn continues(last: &Request, next: &Request) -> bool {
+    let from_file = |r: &Request| r.options & MEMORY_SOURCE == 0 && r.options & PAGE_DESTINATION == 0;
+    let end = last.offset + u64::from(last.source_size);
+    from_file(last) && from_file(next) && last.source == next.source && (end..=end + MERGE_GAP).contains(&next.offset)
+}
+
+/// `LARP_DSTORAGE_MERGE=0`: every request reads the disk on its own, as before.
+fn merges() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_DSTORAGE_MERGE").is_none_or(|v| v != "0");
+        tracing::info!(on, "dstorage: contiguous reads of a file merged into one disk read (LARP_DSTORAGE_MERGE)");
+        on
+    })
+}
+
+/// Reads one merged disk read served, and the requests in them.
+static MERGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Disk reads issued for file requests, merged ones included.
+static FILE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// The bytes of the merged read this worker is serving: the file object, where they start
+    /// in it, and the bytes ([`run_merged`], [`read_from`]).
+    static SPAN: std::cell::RefCell<Option<(usize, u64, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     destinations: destinations::Destinations,
@@ -448,23 +585,19 @@ fn total_ram_gib() -> Option<u64> {
     None
 }
 
-#[cfg(windows)]
-fn available_physical_ram_gib() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut mem = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
-    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullAvailPhys >> 30)
-}
-
-#[cfg(not(windows))]
-fn available_physical_ram_gib() -> Option<u64> {
-    None
-}
-
-/// Installed-memory tier cap for the default DirectStorage worker policy.
+/// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
+///
+/// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
+/// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
+/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
+/// default, plus per-worker decode allocations and thread stacks). Bounding
+/// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
+/// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
+/// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
+/// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
+/// on high-core-count, 16–32 GiB PCs while workers run at
+/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
+/// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
@@ -476,39 +609,8 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
-fn available_memory_cap(available_gib: Option<u64>) -> usize {
-    match available_gib {
-        Some(gb) if gb < 2 => 1,
-        Some(gb) if gb < 4 => 2,
-        Some(gb) if gb < 8 => 4,
-        _ => usize::MAX,
-    }
-}
-
-/// Default DirectStorage worker counts are bounded by installed and available RAM.
-///
-/// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
-/// D3D12 pipeline compilation (~400–600 MiB working set per compile worker),
-/// DirectStorage staging (`STAGING` = 32 MiB by default), per-worker decode
-/// allocations and thread stacks. The installed-memory tiers are 4 workers
-/// up to 16 GiB, 6 up to 24 GiB, 12 up to 32 GiB, 16 up to 64 GiB, 24 above,
-/// or 8 when unknown. `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down,
-/// so 16/24/32/64 GiB hosts typically report 15/23/31/63 GiB.
-///
-/// A second cap uses currently available physical RAM at first scheduler use:
-/// 1 worker below 2 GiB, 2 below 4 GiB, and 4 below 8 GiB. If that query fails,
-/// the installed-memory cap remains in effect. Workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
-/// `DARNER_DSTORAGE_WORKERS` overrides stay uncapped by RAM (`clamp(1, 64)`).
-fn dstorage_workers_for(
-    ram_gib: Option<u64>,
-    available_gib: Option<u64>,
-    parallelism: usize,
-) -> usize {
-    parallelism
-        .max(1)
-        .min(memory_cap(ram_gib))
-        .min(available_memory_cap(available_gib))
+fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
+    parallelism.max(1).min(memory_cap(ram_gib))
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -539,9 +641,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let ram_gib = total_ram_gib();
-        let available_gib = available_physical_ram_gib();
-        let default_workers = dstorage_workers_for(ram_gib, available_gib, parallelism);
+        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -556,13 +656,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(
-            workers = started,
-            default_workers,
-            installed_ram_gib = ?ram_gib,
-            available_physical_ram_gib = ?available_gib,
-            "dstorage: workers"
-        );
+        tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -594,51 +688,125 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// Keeps DirectStorage decompression workers at `THREAD_PRIORITY_NORMAL` (0)
+/// so Windows never starves animation/world/map decompression behind normal-
+/// priority game or layer threads on 6-core CPUs.
+#[cfg(windows)]
+fn init_worker_priority() -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+    };
+    // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for this thread.
+    unsafe {
+        let current = GetCurrentThread();
+        let _ = SetThreadPriority(current, THREAD_PRIORITY_NORMAL);
+        GetThreadPriority(current)
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
-    }
+    let _ = init_worker_priority();
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(mut jobs) = lanes.start_merged() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
-        stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
-        // Release source staging budget before synchronous mip landing so another
-        // queued read can enter staging without waiting on GPU upload scheduling.
-        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
-            let mut lanes = scheduler.lock();
-            lanes.release_staging(&mut job);
-            if std::mem::take(&mut lanes.starved) {
-                scheduler.work.notify_all();
-            }
-        }
-        // A read into a mip handle's transient buffer: its bytes are in
-        // (or failed), and the buffer it completes is detiled and its copy
-        // queued here, before the status entry after it is written
-        // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose copy is not queued. Its hold on the buffer's
-        // memory goes with it.
-        if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
-        }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        run_merged(scheduler, &mut jobs);
         lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
+    }
+}
+
+/// A job ran: its status is written now, as when every read ran on its own. A merged run's
+/// statuses are not held back for the reads after it (with them held, the title saw its
+/// earlier reads complete later than before, and the GPU's copies of its memory went stale
+/// in 2 of 5 runs).
+fn finished(scheduler: &'static Scheduler, job: &Job, result: Result<(), HRESULT>) {
+    let mut lanes = scheduler.lock();
+    lanes.finish(job, result);
+    if std::mem::take(&mut lanes.starved) {
+        scheduler.work.notify_all();
+    }
+    drop(lanes);
+    scheduler.finished.notify_all();
+}
+
+/// Runs `jobs` (one, or reads that continue each other in one file, [`Lanes::start_merged`]):
+/// the span they read comes off the disk in one read, which their own reads are then served from
+/// ([`read_from`]). A span that does not read leaves each to read on its own.
+fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) {
+    if jobs.len() > 1 {
+        let (first, last) = (&jobs[0].request, &jobs[jobs.len() - 1].request);
+        let start = first.offset;
+        let mut span = vec![0; (last.offset + u64::from(last.source_size) - start) as usize];
+        let probe = Request { offset: start, source_size: span.len() as u32, ..*first };
+        if read_from(&probe, &mut span).is_ok() {
+            MERGED[0].fetch_add(1, Ordering::Relaxed);
+            MERGED[1].fetch_add(jobs.len() as u64, Ordering::Relaxed);
+            SPAN.set(Some((first.source as usize, start, span)));
+        }
+    }
+    for job in jobs.iter_mut() {
+        let result = run_one(scheduler, job);
+        finished(scheduler, job, result);
+    }
+    SPAN.set(None);
+    say_merges();
+}
+
+/// Runs one job's request into its destination.
+fn run_one(scheduler: &'static Scheduler, job: &mut Job) -> Result<(), HRESULT> {
+    stats::started(job.queued);
+    let result = execute(&job.request, job.into.as_ref());
+    // Release source staging budget before synchronous mip landing so another
+    // queued read can enter staging without waiting on GPU upload scheduling.
+    if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+        let mut lanes = scheduler.lock();
+        lanes.release_staging(job);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
     }
+    // A read into a mip handle's transient buffer: its bytes are in
+    // (or failed), and the buffer it completes is detiled and its copy
+    // queued here, before the status entry after it is written
+    // (`Lanes::finish`): a view the title writes after the status never
+    // names a level whose copy is not queued. Its hold on the buffer's
+    // memory goes with it.
+    if let Some(into) = job.into.take() {
+        larp_gpu::mips::landed(into, result.is_ok());
+    }
+    stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+    result.map(drop)
+}
+
+/// How often the merge counts are said, in seconds.
+const MERGE_REPORT_S: u64 = 60;
+
+/// Says the disk reads and what merging saved, at most every [`MERGE_REPORT_S`].
+fn say_merges() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if last.is_some_and(|t| now.duration_since(t).as_secs() < MERGE_REPORT_S) {
+        return;
+    }
+    let first = last.is_none();
+    *last = Some(now);
+    if first {
+        return;
+    }
+    let (merged, served, reads) =
+        (MERGED[0].load(Ordering::Relaxed), MERGED[1].load(Ordering::Relaxed), FILE_READS.load(Ordering::Relaxed));
+    tracing::info!(
+        disk_reads = reads,
+        served_by_merged_reads = served,
+        merged_disk_reads = merged,
+        "dstorage: disk reads since the start, the requests merged disk reads served, and those merged reads"
+    );
 }
 
 impl Lanes {
@@ -718,6 +886,48 @@ impl Lanes {
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
+        self.take_front(id, class)
+    }
+
+    /// [`Self::start`], and behind it the reads of the same lane that continue it in the same
+    /// file ([`continues`]), up to [`MERGE_MAX`] bytes in all and while the staging buffer has
+    /// room: one read of the disk serves them all ([`run_merged`]). Each is still a job of its own.
+    fn start_merged(&mut self) -> Option<Vec<Job>> {
+        let first = self.start()?;
+        let (id, class) = (first.lane, self.lanes.get(&first.lane)?.class);
+        let mut jobs = vec![first];
+        if !merges() {
+            return Some(jobs);
+        }
+        loop {
+            let last = &jobs[jobs.len() - 1].request;
+            let Some((_, next, _, _)) = self.lanes.get(&id).and_then(|l| l.reads.front()) else {
+                break;
+            };
+            if !continues(last, next) {
+                break;
+            }
+            let Some(span) = next
+                .offset
+                .checked_add(u64::from(next.source_size))
+                .and_then(|end| end.checked_sub(jobs[0].request.offset))
+            else {
+                break;
+            };
+            if span > MERGE_MAX || self.staged + staging_bytes(next) > self.staging {
+                break;
+            }
+            let Some(job) = self.take_front(id, class) else {
+                break;
+            };
+            jobs.push(job);
+        }
+        Some(jobs)
+    }
+
+    /// The first read of lane `id` (of class `class`), as a running job.
+    fn take_front(&mut self, id: u64, class: usize) -> Option<Job> {
+        let lane = self.lanes.get_mut(&id)?;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
@@ -1361,12 +1571,23 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
+    // A merged read's span holding these bytes ([`run_merged`]).
+    let from_span = SPAN.with_borrow(|span| {
+        let (file, start, bytes) = span.as_ref()?;
+        let at = request.offset.checked_sub(*start)? as usize;
+        let piece = bytes.get(at..at + out.len())?;
+        (*file == request.source as usize).then(|| out.copy_from_slice(piece))
+    });
+    if from_span.is_some() {
+        return Ok(());
+    }
+    FILE_READS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let reader = state.reader();
+    let file = reader.as_ref().unwrap_or(&state.file);
     let mut done = 0;
-    loop {
+    let read = loop {
         if done == out.len() {
             break Ok(());
         }
@@ -1375,7 +1596,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
         }
+    };
+    if let Some(reader) = reader {
+        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
+    read
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1484,6 +1709,120 @@ mod queue_tests {
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
     }
 
+    /// Workers reading one file at once each read through a handle of
+    /// their own, which is kept for the next read.
+    #[test]
+    fn concurrent_reads_of_a_file_take_handles_of_their_own() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-readers-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File {
+            file: std::fs::File::open(&path).unwrap(),
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(false),
+            id: None,
+        };
+        let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
+        let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
+        assert!(handles[0] != handles[1] && handles[0] != handles[2] && handles[1] != handles[2]);
+        // Each its own file object (a duplicated handle would share one, and
+        // its reads would still wait for each other): positions are apart.
+        use std::io::Seek;
+        a.seek(std::io::SeekFrom::Start(9)).unwrap();
+        assert_eq!(b.stream_position().unwrap(), 0);
+        state.readers.lock().unwrap().extend([a, b]);
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+            source: file.cast_const(), offset: 40, source_size: 16, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        let mut out = [0u8; 16];
+        assert_eq!(read_from(&request, &mut out), Ok(()));
+        assert_eq!(out[..], bytes[40..56]);
+        let mut past = [0u8; 32];
+        assert_eq!(read_from(&request, &mut past), Err(END_OF_FILE));
+        // SAFETY: created above and not shared.
+        assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len(), 2);
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Only a drive known not to seek reads side by side: one that seeks,
+    /// or one the host can't tell, keeps reading through its one handle.
+    #[test]
+    fn only_a_drive_known_not_to_seek_reads_side_by_side() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-seeks-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        for (seeks, side_by_side) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None);
+            assert_eq!(state.reader().is_some(), side_by_side, "{seeks:?}");
+            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+            let request = Request {
+                options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+                source: file.cast_const(), offset: 8, source_size: 16, intermediate_size: 0, tag: 0,
+                name: std::ptr::null(),
+            };
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request, &mut out), Ok(()));
+            assert_eq!(out[..], bytes[8..24]);
+            // A reopened handle is kept for the next read; none is opened otherwise.
+            // SAFETY: created above and not shared.
+            let kept = unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len();
+            assert_eq!(kept, usize::from(side_by_side), "{seeks:?}");
+            release::<File>(file.cast());
+        }
+
+        // The real query, through `open_file`: the file starts the way
+        // `File::new` says for whatever this drive answers.
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), 0);
+        // SAFETY: just created and not shared.
+        let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
+        assert_eq!(state.no_readers.load(Ordering::Relaxed), seek_penalty(&state.file) != Some(false));
+        release::<File>(raw.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A file the host refuses to reopen (here: held without sharing)
+    /// stops trying and reads through its own handle, to the end and past.
+    #[test]
+    fn a_file_that_cannot_be_reopened_reads_through_its_own_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("larp-dstorage-unshared-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File {
+            file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(false),
+            id: None,
+        };
+        assert!(state.reader().is_none());
+        assert!(state.no_readers.load(Ordering::Relaxed));
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = |offset| Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+            source: file.cast_const(), offset, source_size: 16, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        for _ in 0..2 {
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request(48), &mut out), Ok(()));
+            assert_eq!(out[..], bytes[48..64]);
+            assert_eq!(read_from(&request(56), &mut out), Err(END_OF_FILE));
+        }
+        // SAFETY: created above and not shared.
+        assert!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().is_empty());
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
     fn queue_for_test() -> *mut Instance<Queue> {
         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
         let mut raw = std::ptr::null_mut();
@@ -1527,40 +1866,23 @@ mod queue_tests {
     }
 
     #[test]
-    fn dstorage_workers_are_capped_by_installed_and_available_memory() {
-        assert_eq!(dstorage_workers_for(Some(15), Some(16), 16), 4);
-        assert_eq!(dstorage_workers_for(Some(16), Some(16), 16), 4);
-        assert_eq!(dstorage_workers_for(Some(17), Some(16), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(23), Some(16), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(24), Some(16), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(25), Some(16), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(31), Some(16), 24), 12);
-        assert_eq!(dstorage_workers_for(Some(32), Some(16), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(33), Some(16), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(63), Some(16), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(64), Some(16), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(65), Some(16), 32), 24);
-        assert_eq!(dstorage_workers_for(Some(128), Some(16), 32), 24);
-        assert_eq!(dstorage_workers_for(None, Some(16), 12), 8);
-        assert_eq!(dstorage_workers_for(Some(32), Some(16), 4), 4);
-        assert_eq!(dstorage_workers_for(Some(16), Some(16), 0), 1);
-        assert_eq!(dstorage_workers_for(Some(32), Some(8), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(32), Some(7), 16), 4);
-        assert_eq!(dstorage_workers_for(Some(32), Some(4), 16), 4);
-        assert_eq!(dstorage_workers_for(Some(32), Some(3), 16), 2);
-        assert_eq!(dstorage_workers_for(Some(32), Some(2), 16), 2);
-        assert_eq!(dstorage_workers_for(Some(32), Some(1), 16), 1);
-        assert_eq!(dstorage_workers_for(Some(32), Some(0), 16), 1);
-        assert_eq!(dstorage_workers_for(Some(32), None, 16), 12);
-    }
-
-    #[test]
-    fn low_available_ram_reduces_default_worker_concurrency() {
-        let installed_only = dstorage_workers_for(Some(32), None, 16);
-        let pressure_aware = dstorage_workers_for(Some(32), Some(3), 16);
-        assert_eq!(installed_only, 12);
-        assert_eq!(pressure_aware, 2);
-        assert_eq!(pressure_aware * 100 / installed_only, 16);
+    fn dstorage_workers_are_capped_by_installed_memory() {
+        assert_eq!(dstorage_workers_for(Some(15), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(16), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(17), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(23), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(24), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(31), 24), 12);
+        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(63), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
+        assert_eq!(dstorage_workers_for(Some(128), 32), 24);
+        assert_eq!(dstorage_workers_for(None, 12), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 4), 4);
+        assert_eq!(dstorage_workers_for(Some(16), 0), 1);
     }
 
     fn test_lanes(staging: u64) -> Lanes {
@@ -1739,6 +2061,53 @@ mod queue_tests {
         let now_fits = lanes.start().expect("lane 1 fits once staging freed");
         assert_eq!(now_fits.lane, 1);
         lanes.finish(&now_fits, Ok(()));
+    }
+
+    fn push_file_read(lanes: &mut Lanes, id: u64, file: usize, offset: u64, source_size: u32) {
+        let request = Request { source: file as *const c_void, offset, ..test_req(source_size, 0) };
+        lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(request, None));
+        lanes.submit(id);
+    }
+
+    #[test]
+    fn start_merged_takes_the_run_of_reads_that_continue_each_other_and_stops_at_a_break() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 16));
+        let k = 48 << 10;
+        // Three reads one after another in file 0x1000, one 64 KiB on (still merged), then one of
+        // another file, then one back at the start of the first.
+        push_file_read(&mut lanes, 1, 0x1000, 0, k);
+        push_file_read(&mut lanes, 1, 0x1000, u64::from(k), k);
+        push_file_read(&mut lanes, 1, 0x1000, u64::from(2 * k) + (64 << 10), k);
+        push_file_read(&mut lanes, 1, 0x2000, u64::from(4 * k), k);
+        push_file_read(&mut lanes, 1, 0x1000, 0, k);
+        let merged = lanes.start_merged().expect("reads queued");
+        assert_eq!(merged.iter().map(|j| j.request.offset).collect::<Vec<_>>(), [0, u64::from(k), u64::from(2 * k) + (64 << 10)]);
+        // Each is a job of its own: each holds its own staging, and finishing them frees it all.
+        assert_eq!(lanes.staged, 3 * u64::from(k));
+        let other = lanes.start_merged().expect("the other file's read");
+        assert_eq!(other.len(), 1);
+        let back = lanes.start_merged().expect("the read back at the start");
+        assert_eq!(back.len(), 1);
+        for job in merged.iter().chain(&other).chain(&back) {
+            lanes.finish(job, Ok(()));
+        }
+        assert_eq!(lanes.staged, 0);
+    }
+
+    #[test]
+    fn start_merged_stops_where_the_staging_buffer_is_full() {
+        // Room for two of three 1 MiB reads: the third waits.
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 16));
+        let m = 1 << 20;
+        for i in 0..3u64 {
+            push_file_read(&mut lanes, 1, 0x1000, i * u64::from(m), m);
+        }
+        lanes.staging = 2 * u64::from(m) + 1;
+        let merged = lanes.start_merged().expect("reads queued");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(lanes.staged, 2 * u64::from(m));
     }
 
     #[test]
@@ -2010,5 +2379,70 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    /// A stand-in file object: only its address is compared, never read through.
+    const FILE_A: usize = 0x1000;
+    const FILE_B: usize = 0x2000;
+    /// A read's size in these tests, as a typical texture run's source.
+    const READ_BYTES: u32 = 48 << 10;
+
+    fn file_read(file: usize, offset: u64, size: u32) -> Request {
+        Request {
+            options: ZLIB,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: size,
+            source: file as *const c_void,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn a_read_that_starts_where_the_last_ends_in_the_same_file_continues_it() {
+        let last = file_read(FILE_A, 0, READ_BYTES);
+        let next = file_read(FILE_A, u64::from(READ_BYTES), READ_BYTES);
+        assert!(continues(&last, &next));
+    }
+
+    #[test]
+    fn a_read_after_a_gap_continues_only_within_the_merge_gap() {
+        let last = file_read(FILE_A, 0, READ_BYTES);
+        let end = u64::from(READ_BYTES);
+        assert!(continues(&last, &file_read(FILE_A, end + MERGE_GAP, READ_BYTES)));
+        assert!(!continues(&last, &file_read(FILE_A, end + MERGE_GAP + 1, READ_BYTES)));
+    }
+
+    #[test]
+    fn reads_of_another_file_or_earlier_bytes_or_memory_do_not_continue() {
+        let last = file_read(FILE_A, 1 << 20, READ_BYTES);
+        assert!(!continues(&last, &file_read(FILE_B, (1 << 20) + u64::from(READ_BYTES), READ_BYTES)));
+        assert!(!continues(&last, &file_read(FILE_A, 0, READ_BYTES)));
+        let mut from_memory = file_read(FILE_A, (1 << 20) + u64::from(READ_BYTES), READ_BYTES);
+        from_memory.options |= MEMORY_SOURCE;
+        assert!(!continues(&last, &from_memory));
+    }
+
+    #[test]
+    fn a_request_inside_a_merged_span_gets_exactly_its_own_bytes() {
+        // The span: 256 bytes of file A from offset 1000, byte i holding i.
+        let span_start = 1000;
+        let span: Vec<u8> = (0..=255).collect();
+        SPAN.set(Some((FILE_A, span_start, span)));
+        let request = file_read(FILE_A, span_start + 16, 8);
+        let mut out = [0u8; 8];
+        assert_eq!(read_from(&request, &mut out), Ok(()));
+        let expected: Vec<u8> = (16..24).collect();
+        assert_eq!(out.as_slice(), expected.as_slice());
+        SPAN.set(None);
     }
 }

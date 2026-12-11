@@ -101,8 +101,7 @@ const REQUIRED: [usize; 3] = [0, 1, 2];
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
-
-/// FSR's optional automatic exposure adjustment.
+/// FSR's optional automatic exposure adjustment (`FFX_UPSCALE_ENABLE_AUTO_EXPOSURE`, 0x20).
 const AUTO_EXPOSURE: u32 = 1 << 5;
 
 static WITHOUT_AUTO_EXPOSURE: OnceLock<bool> = OnceLock::new();
@@ -190,7 +189,6 @@ unsafe impl Sync for Runtime {}
 impl Drop for Runtime {
     fn drop(&mut self) {
         let Some(api) = ffx::api(self.library) else { return };
-        crate::host::wait_gpu_idle();
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a context the runtime made, used by nothing still to run.
         let result = unsafe { (api.destroy)(context, std::ptr::null()) };
@@ -277,8 +275,29 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+    let mut override_desc = std::env::var("LARP_FSR_VERSION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .and_then(|want| {
+            ffx::versions(library, ffx::CREATE_UPSCALE)
+                .into_iter()
+                .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
+                .map(|(id, name)| {
+                    tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
+                    ffx::OverrideVersion {
+                        header: Header::new(ffx::OVERRIDE_VERSION),
+                        version_id: id,
+                    }
+                })
+        });
     if version.is_some() {
+        if let Some(ref mut ov) = override_desc {
+            version_desc.header.next = &mut ov.header;
+        }
         backend.header.next = &mut version_desc.header;
+    } else if let Some(ref mut ov) = override_desc {
+        backend.header.next = &mut ov.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
@@ -398,28 +417,8 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
 /// layer's sharpening ([`crate::sharpen`]; the title asks none).
 pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
-    if desc.is_null() {
-        SKIPPED.fetch_add(1, Relaxed);
-        return ffx::ERROR;
-    }
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
-    if title.render[0] == 0
-        || title.render[1] == 0
-        || title.upscale[0] == 0
-        || title.upscale[1] == 0
-        || !title
-            .jitter
-            .iter()
-            .chain(&title.vectors_scale)
-            .chain(&title.planes)
-            .all(|v| v.is_finite())
-        || !title.fov.is_finite()
-        || title.fov <= 0.0
-    {
-        SKIPPED.fetch_add(1, Relaxed);
-        return ffx::ERROR;
-    }
     let Some(runtime) = ctx.runtime.clone() else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;

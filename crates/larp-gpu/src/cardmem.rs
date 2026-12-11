@@ -40,8 +40,8 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -113,23 +113,11 @@ pub(crate) struct Figures {
     pub(crate) used: u64,
 }
 
-/// Whether the host is an AMD GPU with <= 9 GiB VRAM budget (e.g. 8 GB RDNA 2).
-#[inline]
-pub(crate) fn is_amd_constrained(budget: u64) -> bool {
-    budget <= (9 << 30) && crate::host::host_if_initialized().is_some_and(|h| h.is_amd())
-}
-
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`] (wider margin on <= 8 GiB AMD GPUs to
-    /// prevent WDDM paging stalls).
+    /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
-        let margin = if is_amd_constrained(self.budget) {
-            (self.budget / 10).max(512 << 20)
-        } else {
-            (self.budget / 16).max(MARGIN_LEAST)
-        };
-        self.budget.saturating_sub(margin)
+        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -157,9 +145,16 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    governor: DynamicGovernor,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0,
+    at: None,
+    figures: None,
+    heaps: 0,
+    governor: DynamicGovernor::new(),
+});
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -184,12 +179,32 @@ fn look() -> (Option<Figures>, u64) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
-    (l.frame, l.at) = (frame, Some(Instant::now()));
+    let now = Instant::now();
+    (l.frame, l.at) = (frame, Some(now));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let figures = l.figures;
+    let heaps = l.heaps;
+    let gov_change = if dynamic_vram_enabled() && TEXTURE_DROP_PLACED.load(Relaxed) {
+        l.governor.step(figures, now)
+    } else {
+        None
+    };
+    drop(l);
+    if let Some((old, new, reason)) = gov_change {
+        AUTO_TEXTURE_DROP.store(u64::from(new), Relaxed);
+        tracing::info!(
+            old_drop = old,
+            new_drop = new,
+            used_mb = figures.map_or(0, |f| f.used >> 20),
+            target_mb = figures.map_or(0, |f| f.target() >> 20),
+            budget_mb = figures.map_or(0, |f| f.budget >> 20),
+            "card memory: dynamic VRAM texture drop {old} -> {new} ({reason})"
+        );
+    }
+    (figures, heaps)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -205,20 +220,112 @@ pub(crate) fn figures() -> Option<Figures> {
 /// (`apps/larp` `hooks.rs` `stream_band`); the title then drops the
 /// levels through its own jobs and sets its own views. Textures loaded
 /// whole with their resource have no bands and keep every level.
-static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+static USER_TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+/// Dynamic texture-detail drop managed by [`DynamicGovernor`] (`0..=2`).
+static AUTO_TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the title's band choice is the layer's (`stream_band` placed).
-static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TEXTURE_DROP_PLACED: AtomicBool = AtomicBool::new(false);
+
+static DYNAMIC_VRAM_ON: OnceLock<bool> = OnceLock::new();
+
+const HARD_OVER_BUDGET_HOLD: Duration = Duration::from_secs(2);
+const HARD_OVER_BUDGET_COOLDOWN: Duration = Duration::from_secs(4);
+const RECOVERY_HOLD: Duration = Duration::from_secs(15);
+const RECOVERY_COOLDOWN: Duration = Duration::from_secs(10);
+const RECOVERY_MARGIN_MIN: u64 = 512 << 20;
+const RECOVERY_MARGIN_MAX: u64 = 1024 << 20;
+
+/// Pure hysteresis state machine driving [`AUTO_TEXTURE_DROP`] from live DXGI
+/// VRAM pressure without stepping the title's stream pool budget mid-world.
+#[derive(Debug, Clone, Copy)]
+struct DynamicGovernor {
+    level: u32,
+    over_budget_since: Option<Instant>,
+    under_recovery_since: Option<Instant>,
+    last_change: Option<Instant>,
+}
+
+impl DynamicGovernor {
+    const fn new() -> Self {
+        Self {
+            level: 0,
+            over_budget_since: None,
+            under_recovery_since: None,
+            last_change: None,
+        }
+    }
+
+    fn reset_sustained(&mut self) {
+        self.over_budget_since = None;
+        self.under_recovery_since = None;
+    }
+
+    fn cooldown_elapsed(&self, now: Instant, cooldown: Duration) -> bool {
+        self.last_change
+            .is_none_or(|last| now.saturating_duration_since(last) >= cooldown)
+    }
+
+    fn step(&mut self, figures: Option<Figures>, now: Instant) -> Option<(u32, u32, &'static str)> {
+        let Some(f) = figures.filter(|f| f.budget > 0) else {
+            self.reset_sustained();
+            return None;
+        };
+
+        if f.used > f.budget {
+            self.under_recovery_since = None;
+            let since = *self.over_budget_since.get_or_insert(now);
+            if self.level < MOST_TEXTURE_DROP
+                && now.saturating_duration_since(since) >= HARD_OVER_BUDGET_HOLD
+                && self.cooldown_elapsed(now, HARD_OVER_BUDGET_COOLDOWN)
+            {
+                let old = self.level;
+                self.level += 1;
+                self.reset_sustained();
+                self.last_change = Some(now);
+                return Some((old, self.level, "over DXGI budget"));
+            }
+            return None;
+        }
+
+        self.over_budget_since = None;
+        let recovery_margin = (f.budget / 6).clamp(RECOVERY_MARGIN_MIN, RECOVERY_MARGIN_MAX);
+        if f.used.saturating_add(recovery_margin) <= f.budget {
+            if self.level > 0 {
+                let since = *self.under_recovery_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= RECOVERY_HOLD
+                    && self.cooldown_elapsed(now, RECOVERY_COOLDOWN)
+                {
+                    let old = self.level;
+                    self.level -= 1;
+                    self.under_recovery_since = None;
+                    self.last_change = Some(now);
+                    return Some((old, self.level, "VRAM headroom recovered"));
+                }
+            } else {
+                self.under_recovery_since = None;
+            }
+        } else {
+            self.under_recovery_since = None;
+        }
+        None
+    }
+}
+
+/// Whether the dynamic DXGI VRAM pressure governor (`LARP_DYNAMIC_VRAM`) is enabled.
+pub fn dynamic_vram_enabled() -> bool {
+    *DYNAMIC_VRAM_ON.get_or_init(|| {
+        !std::env::var("LARP_DYNAMIC_VRAM").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+        })
+    })
+}
 
 /// The player's texture detail: `levels` below the title's choice.
 pub fn ask_texture_drop(levels: u32) {
     let levels = levels.min(MOST_TEXTURE_DROP);
-    if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
+    if USER_TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
         tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
-        crate::mips::flush_kept();
-        if crate::host::host_if_initialized().is_some() {
-            crate::shadow::let_go_idle();
-        }
     }
 }
 
@@ -226,10 +333,14 @@ pub fn ask_texture_drop(levels: u32) {
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
 
+fn combine_texture_drop(user: u64, auto: u64) -> u32 {
+    user.max(auto).min(u64::from(MOST_TEXTURE_DROP)) as u32
+}
+
 /// The levels below the title's choice; read at every band the title
-/// chooses.
+/// chooses (`max(user, auto)` clamped to `0..=2`).
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    combine_texture_drop(USER_TEXTURE_DROP.load(Relaxed), AUTO_TEXTURE_DROP.load(Relaxed))
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -263,16 +374,14 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let cap = if is_amd_constrained(f.budget) {
-        f.budget / 2
-    } else {
-        f.budget / 10 * 8
-    };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= cap;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
+}
+
+fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
+    placed.fetch_update(Relaxed, Relaxed, |current| {
+        let next = current.checked_add(bytes)?;
+        (next <= limit.checked_sub(used)?).then_some(next)
+    }).is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -294,6 +403,40 @@ pub(crate) fn share_pool() -> bool {
         Some(&share) => share,
         None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
     })
+}
+
+/// Whether the small host copies are packed into heaps they share
+/// (`crate::copyheaps`): on an AMD card whose budget is under
+/// [`SHARE_UNDER`], on Windows ([`packs_on`]), where a committed buffer of
+/// 64 KiB takes 256 KiB. Packing saves memory and nothing else, so other
+/// cards make each copy committed. `LARP_PACK_COPIES=1` or `0` says it for
+/// the run, whatever the card.
+pub(crate) fn pack_copies() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    // By the first figures there are, and then for the run, as
+    // [`share_pool`].
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => figures().is_some_and(|f| {
+            *BY_CARD.get_or_init(|| {
+                packs_on(crate::host::host().is_some_and(|h| h.is_amd()), crate::host::on_wine(), f.budget)
+            })
+        }),
+    })
+}
+
+/// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
+/// [`SHARE_UNDER`], on Windows' own driver. Under Wine the calls go to
+/// vkd3d-proton, whose small committed buffers were not measured, so there
+/// each copy stays committed (`LARP_PACK_COPIES=1` still packs them).
+fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
+    amd && !wine && budget < SHARE_UNDER
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -354,7 +497,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::block_bytes()),
+            mb(crate::texheap::BLOCK),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -378,4 +521,79 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packs_on;
+
+    #[test]
+    fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
+        let gb = |n: u64| n << 30;
+        // An 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
+        assert!(packs_on(true, false, gb(6) + (512 << 20)));
+        assert!(packs_on(true, false, gb(10) - 1));
+        // A larger AMD card, and any other vendor's: as before.
+        assert!(!packs_on(true, false, gb(10)));
+        assert!(!packs_on(true, false, gb(15)));
+        assert!(!packs_on(false, false, gb(6)));
+        assert!(!packs_on(false, false, gb(23)));
+    }
+
+    #[test]
+    fn copies_are_not_packed_by_default_under_wine() {
+        let gb = |n: u64| n << 30;
+        // The same 8 GB AMD card under vkd3d-proton: not measured there, so
+        // as before.
+        assert!(!packs_on(true, true, gb(6) + (512 << 20)));
+        assert!(!packs_on(true, true, gb(10) - 1));
+        assert!(!packs_on(false, true, gb(6)));
+    }
+}
+
+#[cfg(test)]
+mod placement_budget_tests {
+    use super::*;
+
+    #[test]
+    fn only_one_racing_request_can_take_the_last_bytes() {
+        let placed = AtomicU64::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        let winners = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8).map(|_| s.spawn(|| {
+                barrier.wait();
+                reserve_placement(&placed, 16, 24, 8)
+            })).collect();
+            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+        assert_eq!(placed.load(Relaxed), 8);
+        assert!(!reserve_placement(&placed, 25, 24, 0));
+        assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
+        assert_eq!(placed.load(Relaxed), 8);
+    }
+
+    #[test]
+    fn dynamic_governor_steps_up_under_pressure_and_recovers() {
+        let mut gov = DynamicGovernor::new();
+        let t0 = Instant::now();
+        let over_budget = Some(Figures {
+            budget: 7000 << 20,
+            system: 7000 << 20,
+            used: 7100 << 20,
+        });
+        assert_eq!(gov.step(over_budget, t0), None);
+        let step1 = gov.step(over_budget, t0 + HARD_OVER_BUDGET_HOLD);
+        assert_eq!(step1.map(|(o, n, _)| (o, n)), Some((0, 1)));
+
+        let healthy = Some(Figures {
+            budget: 7000 << 20,
+            system: 7000 << 20,
+            used: 5500 << 20,
+        });
+        let t1 = t0 + HARD_OVER_BUDGET_HOLD + Duration::from_secs(1);
+        assert_eq!(gov.step(healthy, t1), None);
+        let rec = gov.step(healthy, t1 + RECOVERY_HOLD);
+        assert_eq!(rec.map(|(o, n, _)| (o, n)), Some((1, 0)));
+    }
 }

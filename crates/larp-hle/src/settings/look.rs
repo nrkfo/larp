@@ -79,6 +79,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
+            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
+            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
@@ -120,9 +123,13 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex"]),
+            ("look.section.latency", &["reflex", "antilag2"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
+    ),
+    (
+        "look.tab.performance",
+        &[("look.section.world_draws", &["draw_scale", "crowd_density", "traffic_density"])],
     ),
 ];
 
@@ -244,7 +251,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
         }
-        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
+        Item::Start(i) if !super::extra::fixed(i) && !xess_paces(s, i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
@@ -408,6 +415,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
             }
+            Some(&Item::Start(i)) if xess_paces(s, i) => {
+                s.menu.note = Some(t("look.fg_backend.xefg_note").to_owned());
+            }
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
@@ -439,7 +449,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::set_keyboard_driving(s, to != 0);
                 }
             }
-            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+            Some(&Item::Opt(o)) => match s.opts[o].fixed_by() {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
@@ -629,6 +639,18 @@ fn view(s: &State) -> View {
                         pending,
                     }
                 }
+                Item::Start(i) if xess_paces(s, i) => {
+                    let o = &super::extra::STARTS[i];
+                    let value = t("look.fg_backend.xefg").to_owned();
+                    Line::Row {
+                        label: t(&format!("look.start.{}.label", o.key)).to_owned(),
+                        values: vec![value.clone()],
+                        value,
+                        control: Control::Choice,
+                        dim: true,
+                        pending: false,
+                    }
+                }
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::current(s, i);
@@ -687,10 +709,14 @@ fn view(s: &State) -> View {
                                 Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
                                 _ => Control::Choice,
                             };
-                            let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
+                            let pending = if super::fg::when(s, o, opt.wanted).is_some() {
+                                super::fg::pending(s, o)
+                            } else {
+                                opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_))
+                            };
                             pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, o, j.checked_sub(1), v)).collect();
+                            let value = with_size(s, o, opt.wanted, opt.display_text(opt.wanted));
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
                     }
@@ -754,6 +780,15 @@ fn view(s: &State) -> View {
                 notes,
             )
         }
+        Some(&Item::Start(i)) if xess_paces(s, i) => {
+            let o = &super::extra::STARTS[i];
+            (
+                t(&format!("look.start.{}.label", o.key)).to_owned(),
+                t(&format!("look.start.{}.about", o.key)).to_owned(),
+                vec![(t("look.fg_backend.xefg").to_owned(), true)],
+                vec![t("look.fg_backend.xefg_note").to_owned()],
+            )
+        }
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
@@ -815,8 +850,15 @@ fn view(s: &State) -> View {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            // A value that would take a restart (a switch to or from Intel XeSS) says so before it is taken.
+            let restart_tag = |pick: super::Pick, text: String| match super::fg::when(s, o, pick) {
+                Some(When::Start(_)) if opt.env.is_none() => format!("{text} · {}", t("look.fg.restart_tag")),
+                _ => text,
+            };
+            let mut options = vec![(restart_tag(None, with_size(s, o, None, default_text)), opt.wanted.is_none())];
+            options.extend((0..opt.def.choices.len()).map(|i| {
+                (restart_tag(Some(i), with_size(s, o, Some(i), opt.display_text(Some(i)))), opt.wanted == Some(i))
+            }));
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
@@ -825,15 +867,21 @@ fn view(s: &State) -> View {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
                 }
             }
-            match (&opt.env, opt.def.env) {
-                (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
+            let fg_row = super::fg::when(s, o, opt.wanted).is_some();
+            match (&opt.env, opt.fixed_by()) {
+                (Some((text, _)), Some(var)) => {
+                    notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text]));
+                    if fg_row {
+                        notes.push(format!("\t{}", super::status_of(s, o)));
+                    }
+                }
                 _ => {
-                    let when = opt.when(s.live);
+                    let when = super::when_of(s, o, opt.wanted);
                     let soon = matches!(when, When::Now | When::Reset);
-                    let running = if opt.wanted != opt.running && !soon {
+                    let running = if !fg_row && opt.wanted != opt.running && !soon {
                         larp_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
                     } else {
-                        super::ours_status(opt.def.target)
+                        super::status_of(s, o)
                     };
                     // A line after a tab: plain help under the pink note, in white.
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
@@ -928,9 +976,18 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
     }
 }
 
+/// The pacing row (`fg_backend`) while Intel XeSS is the frame generator
+/// chosen: XeSS paces its own frames, so neither value would do anything.
+fn xess_paces(s: &State, i: usize) -> bool {
+    super::extra::STARTS[i].key == "fg_backend" && super::fg::xess_chosen(s)
+}
+
 /// The render size of a value of the render scale or of the upscaler's mode,
-/// after its name: "2/3 · 1280 × 720".
-fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> String {
+/// after its name: "2/3 · 1280 × 720"; a frame generation multiplier XeSS
+/// runs lower, with what it runs ("3x · XeSS 2x").
+fn with_size(s: &State, o: usize, pick: Option<usize>, text: String) -> String {
+    let opt = &s.opts[o];
+    let text = super::fg::count_text(s, o, pick, text);
     let (w, h) = output_size(s);
     let size = match opt.def.key {
         "scaling_mode" => {
@@ -990,9 +1047,9 @@ const INK: Rgb = (0x24, 0x00, 0x38);
 const PINK: Rgb = (0xFD, 0x74, 0xAF);
 const DIM: Rgb = (0xB8, 0x9C, 0xC0);
 
-const TITLE_FACE: &str = "Segoe UI";
-const HEAD_FACE: &str = "Segoe UI";
-const BODY_FACE: &str = "Segoe UI";
+const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
+const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
+const BODY_FACE: &str = "Verdana";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
 
 #[repr(C)]
@@ -1150,7 +1207,7 @@ impl Canvas {
     fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let top = mid - font.1 as f32 * 0.66;
+        let top = mid - font.1 as f32 * if font.0 == BODY_FACE { 0.70 } else { 0.62 };
         // SAFETY: our DC and font; the text is ours.
         unsafe {
             SelectObject(self.dc, f);
@@ -1379,20 +1436,20 @@ fn draw_control(
     match control {
         Control::Switch(on) => {
             // The word, then the switch at the right.
-            let (x, wd, ht) = (geo.x(arrow_right - 45.0), geo.s(61.0), geo.s(28.0));
+            let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
             let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
             let r = ht / 2.0 - geo.s(3.0);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
             c.disc(cx, mid, r, IVORY);
-            c.text_right(geo.x(arrow_right - 65.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
+            c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
         }
         Control::Choice => {
             // As Darner's: the value, its place in the list ("1 / 4"), then both arrows at the right.
             let left = geo.x(arrow_right - 36.0);
             let right = geo.x(arrow_right);
             let at = values.iter().position(|v| v == value);
-            let mut end = geo.x(arrow_right - 65.0);
+            let mut end = geo.x(855.0);
             if let (Some(i), true) = (at, values.len() > 1) {
                 let count = format!("{}  /  {}", i + 1, values.len());
                 c.text_right(end, mid, &count, font, ink);
@@ -1474,22 +1531,22 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     let line_t = geo.s(1.5).max(1.0);
-    let tab_font = (TITLE_FACE, geo.px(25.0), 600);
-    let heading_font = (HEAD_FACE, geo.px(32.0), 600);
-    let label_font = (BODY_FACE, geo.px(23.0), 400);
-    let help_font = (BODY_FACE, geo.px(24.0), 400);
-    let help_strong = (BODY_FACE, geo.px(24.0), 600);
+    let tab_font = (TITLE_FACE, geo.px(27.0), 400);
+    let heading_font = (HEAD_FACE, geo.px(35.0), 400);
+    let label_font = (BODY_FACE, geo.px(24.0), 400);
+    let help_font = (BODY_FACE, geo.px(25.0), 400);
+    let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
     // The title and the tabs.
-    c.text(geo.x(56.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(34.0), 600), WHITE);
+    c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
     // is in sight. The keys that turn the tabs at both ends.
-    let (ty0, ty1) = (geo.y(79.0), geo.y(114.0));
+    let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
     let tmid = (ty0 + ty1) / 2.0;
     let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
-    let (room0, room1) = (geo.x(98.0), geo.x(1052.0));
+    let (room0, room1) = (geo.x(76.0), geo.x(985.0));
     let (pad_x, gap, slant, fade) = (geo.s(15.0), geo.s(6.0), geo.s(6.0), geo.s(56.0));
     let widths: Vec<f32> = v.tabs.iter().map(|n| c.width(n, tab_font) + 2.0 * pad_x).collect();
     let mut starts = Vec::with_capacity(widths.len());
@@ -1560,7 +1617,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     let right_key = (room0 + row_len.min(room) + geo.s(35.0)).min(room1 + geo.s(35.0));
-    for (kname, kx) in [(key_l, geo.x(70.0)), (key_r, right_key)] {
+    for (kname, kx) in [(key_l, geo.x(48.0)), (key_r, right_key)] {
         let kf = (HEAD_FACE, geo.px(19.0), 700);
         let kw = c.width(kname, kf);
         let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
@@ -1592,8 +1649,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
-    let (lx0, lx1): (f32, f32) = (56.0, 1044.0);
-    let arrow_right = 1005.0;
+    let (lx0, lx1): (f32, f32) = (33.0, 1080.0);
+    let arrow_right = 1035.0;
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
@@ -1620,7 +1677,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 if picked {
                     c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
                 } else {
-                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(lx1 - 20.0), geo.y(y1), WHITE, 0.18, false);
+                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(1060.0), geo.y(y1), WHITE, 0.18, false);
                 }
                 if *pending {
                     c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
@@ -1644,7 +1701,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // More above or below: a thin light bar at the list's right, as long as the part shown.
     let total = content_end - top;
     if total > bottom - top + 0.5 {
-        let (bx0, bx1) = (geo.x(1052.0), geo.x(1059.0));
+        let (bx0, bx1) = (geo.x(1088.0), geo.x(1095.0));
         let shown = (bottom - top) / total;
         let t0 = top + (bottom - top) * (scroll / total);
         let t1 = (t0 + (bottom - top) * shown).min(bottom);
@@ -1653,9 +1710,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // The help on the right: the title level with the first heading, a pink line under it,
     // then the text 39 a line.
-    let (hx0, hx1): (f32, f32) = (1130.0, 1864.0);
+    let (hx0, hx1): (f32, f32) = (1145.0, 1869.0);
     let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
+    let fitted_title = c.fitted(&v.help_title, heading_font, geo.s(hx1 - hx0));
+    c.text(geo.x(hx0), geo.y(hy + 35.0), &fitted_title, heading_font, WHITE);
     c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
     hy += 109.0;
     let step = 39.0;
@@ -1697,19 +1755,19 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     }
 
     // The foot: what the menu says, and the buttons.
-    let foot_mid = geo.y(1032.0);
-    let foot_px = geo.px(28.0);
-    let mut right = geo.x(1864.0);
+    let foot_mid = geo.y(1036.0);
+    let foot_px = geo.px(30.0);
+    let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
         right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
         right -= geo.s(36.0);
     }
     if let Some(note) = &v.foot_note {
-        let f = (BODY_FACE, geo.px(23.0), 400);
-        let beside = right - geo.x(56.0);
-        let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(986.0), geo.s(1808.0)) };
+        let f = (BODY_FACE, geo.px(24.0), 400);
+        let beside = right - geo.x(33.0);
+        let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
         let note = c.fitted(note, f, room);
-        c.text(geo.x(56.0), mid, &note, f, PINK);
+        c.text(geo.x(33.0), mid, &note, f, PINK);
     }
 
     // Reset the tab? Over all of it.
@@ -1751,6 +1809,21 @@ mod tests {
     }
 
     #[test]
+    fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
+        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+        let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
+        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
+        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
+        for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "motion_blur"] {
+            assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
+            assert!(
+                LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),
+                "{key} has no row"
+            );
+        }
+    }
+
+    #[test]
     fn controls_tab_includes_keyboard_driving_toggle() {
         let controls = LAYOUT
             .iter()
@@ -1762,6 +1835,17 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn performance_tab_includes_draw_and_density_sliders() {
+        let perf = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.performance")
+            .expect("performance tab");
+        assert!(perf.1.iter().any(|(_, items)| items.contains(&"draw_scale")));
+        assert!(perf.1.iter().any(|(_, items)| items.contains(&"crowd_density")));
+        assert!(perf.1.iter().any(|(_, items)| items.contains(&"traffic_density")));
     }
 
     fn sample(ask_reset: bool) -> View {

@@ -120,6 +120,45 @@ impl File {
         }
     }
 
+    /// `xess_fg = <value>`, XeSS frame generation's own row in files of the
+    /// builds before it was a frame generator: taken out with its comment,
+    /// and a multiplier (`2x` to `4x`) given to the rows that now choose it,
+    /// `frame_generator = xess` and `frame_generation = <multiplier>`, so the
+    /// next start runs what the file asked for. What it did, for the log;
+    /// none without such a line.
+    pub(super) fn migrate_xess_fg(&mut self) -> Option<String> {
+        let value = self.entries().filter(|e| e.key == "xess_fg").last()?.value.to_owned();
+        while let Some(i) = self.lines.iter().position(|l| entry(l).is_some_and(|(k, _)| k == "xess_fg")) {
+            // The comment the default file wrote above it, and the blank line before that.
+            let mut from = i;
+            while from > 0 && self.lines[from - 1].trim_start().starts_with(';') {
+                from -= 1;
+            }
+            if from == i || !self.lines[from].trim_start().starts_with("; XeSS Frame Generation.") {
+                from = i;
+            } else if from > 0 && self.lines[from - 1].trim().is_empty() {
+                from -= 1;
+            }
+            self.lines.drain(from..=i);
+        }
+        // The frame generator's comment of the default file, which listed the
+        // generators before XeSS was one.
+        for l in &mut self.lines {
+            if l.trim() == "; Values: default, dlss, fsr, mvfg, ditto. Takes effect at once. LARP_FRAME_GENERATOR wins over it." {
+                *l = "; Values: default, dlss, fsr, mvfg, ditto, xess. Takes effect at once (xess at the next start). LARP_FRAME_GENERATOR wins over it.".to_owned();
+            }
+        }
+        let multiplier = value.trim_end_matches(['x', 'X']).parse::<u32>().ok().filter(|m| (2..=4).contains(m));
+        Some(match multiplier {
+            Some(m) => {
+                self.set("frame_generator", "xess", Page::Picture);
+                self.set("frame_generation", &format!("{m}x"), Page::Picture);
+                format!("xess_fg = {value} is now frame_generator = xess and frame_generation = {m}x")
+            }
+            None => format!("xess_fg = {value} taken out (Intel XeSS is now a choice of frame_generator)"),
+        })
+    }
+
     pub(super) fn text(&self) -> String {
         let mut text = self.lines.join("\n");
         text.push('\n');
@@ -177,6 +216,7 @@ fn localize_start_reason(why: &str) -> &str {
         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
+        super::fg::XESS_REASON => "setting.start_reason.xefg",
         _ => return why,
     };
     larp_core::i18n::text(key)
@@ -264,6 +304,71 @@ mod tests {
             file.text(),
             "[untested]\ntexture_distance_buildings = 1 ; mine\nobject_detail_distance = 2\n"
         );
+    }
+
+    /// The default file of the builds with XeSS's own row, its comments as written.
+    fn with_xess_row(generator: &str, generation: &str, xess: &str) -> String {
+        format!(
+            "[picture]\n\n; Frame generation. Pictures generated.\n; Values: default, off, 2x, 3x, 4x, 5x, 6x. Takes effect at once. LARP_FRAME_GENERATION wins over it.\n\
+             frame_generation = {generation}\n\n; Frame generator. What generates.\n\
+             ; Values: default, dlss, fsr, mvfg, ditto. Takes effect at once. LARP_FRAME_GENERATOR wins over it.\n\
+             frame_generator = {generator}\n\n; XeSS Frame Generation. Use Intel XeSS frame generation instead.\n\
+             ; Values: default, off, 2x, 3x, 4x. Takes effect at the next start (XeSS frame generation requires its own swap chain). LARP_XESS_FG wins over it.\n\
+             xess_fg = {xess}\n\n; NVIDIA Reflex. The driver.\nreflex = default\n"
+        )
+    }
+
+    fn values_of(file: &File) -> Vec<(String, String)> {
+        file.entries().map(|e| (e.key.to_owned(), e.value.to_owned())).collect()
+    }
+
+    #[test]
+    fn xess_fg_on_becomes_the_xess_frame_generator_at_its_multiplier() {
+        for (xess, generation) in [("2x", "2x"), ("3X", "3x"), ("4", "4x")] {
+            let mut file = File::parse(&with_xess_row("fsr", "off", xess));
+            let said = file.migrate_xess_fg().expect("moved");
+            assert!(said.contains("frame_generator = xess"), "{said}");
+            assert_eq!(
+                values_of(&file),
+                [
+                    ("frame_generation".to_owned(), generation.to_owned()),
+                    ("frame_generator".to_owned(), "xess".to_owned()),
+                    ("reflex".to_owned(), "default".to_owned()),
+                ],
+                "{xess}"
+            );
+            let text = file.text();
+            assert!(!text.contains("XeSS Frame Generation") && !text.contains("xess_fg"), "{text}");
+            assert!(text.contains("dlss, fsr, mvfg, ditto, xess."), "{text}");
+            assert!(text.contains("xess\n\n; NVIDIA Reflex"), "one blank line kept between options: {text}");
+            // Moved once: the next start reads it as it is.
+            assert_eq!(file.migrate_xess_fg(), None);
+        }
+    }
+
+    #[test]
+    fn xess_fg_off_or_default_is_taken_out_and_nothing_else_changes() {
+        for xess in ["off", "default", "0", "junk"] {
+            let mut file = File::parse(&with_xess_row("fsr", "3x", xess));
+            assert!(file.migrate_xess_fg().is_some());
+            assert_eq!(
+                values_of(&file),
+                [
+                    ("frame_generation".to_owned(), "3x".to_owned()),
+                    ("frame_generator".to_owned(), "fsr".to_owned()),
+                    ("reflex".to_owned(), "default".to_owned()),
+                ],
+                "{xess}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hand_written_xess_fg_line_goes_without_the_comment_of_another_option() {
+        let mut file = File::parse("[picture]\n; mine, keep\nxess_fg = 2x ; on\nreflex = on\n");
+        file.migrate_xess_fg();
+        assert_eq!(file.text(), "[picture]\n; mine, keep\nreflex = on\nframe_generator = xess\nframe_generation = 2x\n");
+        assert_eq!(File::parse("[picture]\nreflex = on\n").migrate_xess_fg(), None);
     }
 
     #[test]

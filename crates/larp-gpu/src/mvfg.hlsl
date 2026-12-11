@@ -7,8 +7,9 @@
 // (the title's own depth where it is inverted, else 1 - depth), so "farther" is "smaller" in every comparison.
 //
 // passes: 1 prep (B's motion dilated by nearest depth), 0 clear (keys and level 0, before each generated frame),
-// 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest wins), 3 scatter motion (the winners),
-// 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size;
+// 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest/slower wins), 8 scatter tie-break (the winning
+// texel's unique linear source index), 3 scatter motion (the unique winner writes level 0), 4 pyramid down (farthest
+// valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size;
 // 7 the title's interface put back over a frame generated from pictures without it (crate::mvfg::interface).
 
 cbuffer Constants : register(b0)
@@ -66,7 +67,11 @@ float2 mv_of(Texture2D<float4> tex, int2 q, float2 s)
 float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz) - 1), 0)).x); }
 float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA) - 1), 0)).x); }
 float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
-float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
+float2 mA(int2 q)
+{
+    const float2 m = mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA);
+    return (rszA.x == rsz.x && rszA.y == rsz.y) ? m : m * (float2(rsz) / float2(max(rszA, uint2(1u, 1u))));
+}
 
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -129,14 +134,21 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
 #elif PASS == 0 // ---------------- clear: keys and level 0 ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
+    uint lw, lh;
+    lvl[0].GetDimensions(lw, lh);
     const int2 o = int2(id.xy);
-    if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
+    if (o.x >= int(lw) || o.y >= int(lh))
         return;
-    keys[uint(o.y) * rsz.x + uint(o.x)] = 0u;
+    if (o.x < int(rsz.x) && o.y < int(rsz.y))
+    {
+        const uint slot = (uint(o.y) * rsz.x + uint(o.x)) * 2u;
+        keys[slot] = 0u;
+        keys[slot + 1u] = 0u;
+    }
     lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
 }
-#elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
-void splat(float2 pos, uint key, float4 v)
+#elif PASS == 2 || PASS == 8 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
+void splat(float2 pos, uint key, uint tie, float4 v)
 {
     const int2 f = int2(floor(pos));
     for (int j = 0; j < 4; ++j)
@@ -144,12 +156,18 @@ void splat(float2 pos, uint key, float4 v)
         const int2 q = f + int2(j & 1, j >> 1);
         if (q.x < 0 || q.y < 0 || q.x >= int(rsz.x) || q.y >= int(rsz.y))
             continue;
-        const uint i = uint(q.y) * rsz.x + uint(q.x);
+        const uint slot = (uint(q.y) * rsz.x + uint(q.x)) * 2u;
 #if PASS == 2
         uint was;
-        InterlockedMax(keys[i], key, was);
+        InterlockedMax(keys[slot], key, was);
+#elif PASS == 8
+        if (keys[slot] == key)
+        {
+            uint was;
+            InterlockedMax(keys[slot + 1u], tie, was);
+        }
 #else
-        if (keys[i] == key)
+        if (keys[slot] == key && keys[slot + 1u] == tie)
             lvl[0][q] = v;
 #endif
     }
@@ -164,14 +182,14 @@ void splat(float2 pos, uint key, float4 v)
         return;
     // The nearest texel wins a place, but depth is B's, and the road just behind a car has come nearer since the time
     // being generated: depths within 20 % tie (log steps), and of those the slower texel wins - what stands still on
-    // screen is what was in front.
-    uint key = 1u; // the sky (depth 0) still counts
-    if (v.z > 0.0)
-    {
-        const int q = max(int(floor((log2(v.z) + 40.0) * 3.8018)), 0); // 1 / log2(1.2)
-        key = ((uint(q) << 8) | uint(255 - min(int(length(v.xy)), 255))) + 1u;
-    }
-    splat(float2(o) + (1.0 - t) * v.xy, key, float4(v.xy, v.z, 1.0));
+    // screen is what was in front. A second atomic pass (`PASS == 8`) resolves exact `(band, inv_speed)` ties using
+    // the collision-free linear source index `tie` (`uint(o.y) * rsz.x + uint(o.x) + 1u`), so at most one source
+    // texel writes each destination texel in `PASS == 3`, eliminating non-atomic overwrite shimmer on outlines.
+    const uint inv_speed = 255u - uint(clamp(length(v.xy), 0.0, 255.0));
+    const uint band = (v.z > 0.0) ? (uint(clamp(floor((log2(v.z) + 40.0) * 3.8018), 0.0, 159.0)) + 2u) : 1u;
+    const uint key = (band << 8) | inv_speed;
+    const uint tie = uint(o.y) * rsz.x + uint(o.x) + 1u;
+    splat(float2(o) + (1.0 - t) * v.xy, key, tie, float4(v.xy, v.z, 1.0));
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -179,15 +197,22 @@ void splat(float2 pos, uint key, float4 v)
     uint sw, sh, dw, dh;
     lvl[level].GetDimensions(sw, sh);
     lvl[level + 1].GetDimensions(dw, dh);
+    const uint2 active_src = min(uint2(sw, sh), max((rsz + ((1u << level) - 1u)) >> level, uint2(1u, 1u)));
+    const uint2 active_dst = min(uint2(dw, dh), max((rsz + ((1u << (level + 1u)) - 1u)) >> (level + 1u), uint2(1u, 1u)));
     const int2 o = int2(id.xy);
     if (o.x >= int(dw) || o.y >= int(dh))
         return;
+    if (o.x >= int(active_dst.x) || o.y >= int(active_dst.y))
+    {
+        lvl[level + 1][o] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
     float4 best = float4(0.0, 0.0, 0.0, 0.0);
     float bd = 1e30;
     for (int j = 0; j < 4; ++j)
     {
         const int2 q = o * 2 + int2(j & 1, j >> 1);
-        if (q.x >= int(sw) || q.y >= int(sh))
+        if (q.x >= int(active_src.x) || q.y >= int(active_src.y))
             continue;
         const float4 v = lvl[level][q];
         if (v.w > 0.5 && v.z < bd)
@@ -204,12 +229,14 @@ void splat(float2 pos, uint key, float4 v)
     uint fw, fh, pw, ph;
     lvl[level].GetDimensions(fw, fh);
     lvl[level + 1].GetDimensions(pw, ph);
+    const uint2 active_fine = min(uint2(fw, fh), max((rsz + ((1u << level) - 1u)) >> level, uint2(1u, 1u)));
+    const uint2 active_parent = min(uint2(pw, ph), max((rsz + ((1u << (level + 1u)) - 1u)) >> (level + 1u), uint2(1u, 1u)));
     const int2 o = int2(id.xy);
-    if (o.x >= int(fw) || o.y >= int(fh))
+    if (o.x >= int(active_fine.x) || o.y >= int(active_fine.y))
         return;
     if (lvl[level][o].w > 0.5)
         return;
-    const float4 p = lvl[level + 1][min(o / 2, int2(pw, ph) - 1)];
+    const float4 p = lvl[level + 1][min(int2(id.xy >> 1u), int2(active_parent) - 1)];
     if (p.w > 0.5)
         lvl[level][o] = float4(p.xyz, 1.0);
 }
@@ -276,7 +303,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     // turning): B's own motion here
     if (v.w < 0.5)
         v = float4(mB(r), rzB(r), 1.0);
-    const bool hole = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
+    const bool hole = keys[(uint(r.y) * rsz.x + uint(r.x)) * 2u] == 0u;
     // A gap because B's part has left the frame, not because something covers it (at speed: a line and a box along the
     // bottom and right): B's own motion continued past the frame edge, followed back to the last place inside the frame.
     bool offB = false;
