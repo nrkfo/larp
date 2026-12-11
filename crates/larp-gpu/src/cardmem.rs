@@ -419,13 +419,22 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
+/// under [`placement_limit`] (65% of the budget under [`SHARE_UNDER`],
+/// 80% otherwise). Copies are made as the world loads, before its textures
+/// and targets are on the card: the remainder is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
+    reserve_placement(&PLACED_SINCE, f.used, placement_limit(f.budget), bytes)
+}
+
+fn placement_limit(budget: u64) -> u64 {
+    if budget < SHARE_UNDER {
+        budget / 20 * 13
+    } else {
+        budget / 10 * 8
+    }
 }
 
 fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
@@ -671,5 +680,12 @@ mod placement_budget_tests {
         assert_eq!(gov.step_with_mode(low, t2, true), None);
         let rec = gov.step_with_mode(low, t2 + RECOVERY_HOLD, true);
         assert_eq!(rec.map(|(o, n, _)| (o, n)), Some((1, 0)));
+    }
+
+    #[test]
+    fn placement_limit_reserves_extra_headroom_under_10_gib() {
+        let gib = 1u64 << 30;
+        assert_eq!(placement_limit(8 * gib), (8 * gib) / 20 * 13);
+        assert_eq!(placement_limit(12 * gib), (12 * gib) / 10 * 8);
     }
 }

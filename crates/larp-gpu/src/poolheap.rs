@@ -397,43 +397,18 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     } else {
         Vec::new()
     };
-    let allow = |i: usize, j: usize| -> u64 {
-        if !limit_overlap {
-            return u64::MAX;
-        }
-        allowed_overlap(common[i][j], ones[i].bytes, ones[i].size, ones[j].bytes, ones[j].size)
-    };
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it, by no more than the common-byte limit above.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+    let pack_items: Vec<PackItem> = ones
+        .iter()
+        .map(|o| PackItem {
+            address: o.address,
+            size: o.size,
+            alignment: o.alignment,
+            heap: o.heap,
+            bytes: o.bytes,
+        })
+        .collect();
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| {
-                there.iter().all(|&(from, to, j)| {
-                    to <= at
-                        || from >= at + one.size
-                        || (shares[i][j] && to.min(at + one.size) - from.max(at) <= allow(i, j))
-                })
-            })
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
-    }
+    let (placed, offsets) = pack_offsets(&pack_items, heaps_n, &shares, &common, limit_overlap);
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -575,14 +550,130 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
     scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
 }
 
+/// Placement input for [`pack_offsets`], independent of D3D12 handles.
+#[derive(Clone, Copy)]
+struct PackItem {
+    address: usize,
+    size: u64,
+    alignment: u64,
+    heap: usize,
+    bytes: u64,
+}
+
+/// Packs `items` into `heaps_n` heaps, largest first, at the lowest aligned
+/// offset where every overlapping item shares a console page and overlaps by
+/// no more than [`allowed_overlap`]. Includes partial-overlap candidates
+/// (`to - allow`) so bounded overlaps actually reuse memory instead of
+/// falling through to the heap tail.
+fn pack_offsets(
+    items: &[PackItem],
+    heaps_n: usize,
+    shares: &[Vec<bool>],
+    common: &[Vec<u64>],
+    limit_overlap: bool,
+) -> (Vec<Vec<(u64, u64, usize)>>, Vec<u64>) {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(items[i].size), items[i].address));
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+    let mut offsets = vec![0u64; items.len()];
+    let mut candidates: Vec<u64> = Vec::new();
+    for &i in &order {
+        let item = &items[i];
+        let align = item.alignment.max(1);
+        let there = &mut placed[item.heap];
+        let allow = |j: usize| -> u64 {
+            if !limit_overlap {
+                return u64::MAX;
+            }
+            allowed_overlap(common[i][j], item.bytes, item.size, items[j].bytes, items[j].size)
+        };
+        let fits = |at: u64| -> bool {
+            let Some(at_end) = at.checked_add(item.size) else {
+                return false;
+            };
+            there.iter().all(|&(from, to, j)| {
+                to <= at
+                    || from >= at_end
+                    || (shares[i][j] && to.min(at_end) - from.max(at) <= allow(j))
+            })
+        };
+        candidates.clear();
+        candidates.extend(ends[item.heap].iter().map(|&end| end.next_multiple_of(align)));
+        if limit_overlap {
+            for &(from, to, j) in there.iter() {
+                if !shares[i][j] {
+                    continue;
+                }
+                let ov = allow(j);
+                if ov == 0 {
+                    continue;
+                }
+                if ov < item.size {
+                    candidates.push(to.saturating_sub(ov).next_multiple_of(align));
+                }
+                if ov < items[j].size {
+                    if let Some(head_end) = from.checked_add(ov) {
+                        if head_end >= item.size {
+                            let raw = head_end - item.size;
+                            candidates.push(raw - (raw % align));
+                        }
+                    }
+                }
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        let at = candidates.iter().copied().find(|&at| fits(at)).unwrap_or(0);
+        offsets[i] = at;
+        there.push((at, at + item.size, i));
+        let end = at + item.size;
+        let heap_ends = &mut ends[item.heap];
+        if let Err(spot) = heap_ends.binary_search(&end) {
+            heap_ends.insert(spot, end);
+        }
+    }
+    (placed, offsets)
+}
+
 #[cfg(test)]
 mod overlap_tests {
-    use super::allowed_overlap;
+    use super::{PackItem, allowed_overlap, pack_offsets};
 
     #[test]
     fn allowed_overlap_scales_common_console_bytes_to_host_size() {
         assert_eq!(allowed_overlap(1 << 20, 4 << 20, 4 << 20, 2 << 20, 3 << 20), 1 << 20);
         assert_eq!(allowed_overlap(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 0);
         assert_eq!(allowed_overlap(2 << 20, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 2 << 20);
+    }
+
+    #[test]
+    fn pack_offsets_reuses_partial_overlap_instead_of_pushing_to_tail() {
+        let mb = 1u64 << 20;
+        let items = [
+            PackItem { address: 0x1000, size: 10 * mb, alignment: 64 << 10, heap: 0, bytes: 10 * mb },
+            PackItem { address: 0x2000, size: 10 * mb, alignment: 64 << 10, heap: 0, bytes: 10 * mb },
+        ];
+        let shares = vec![vec![false, true], vec![true, false]];
+        let common = vec![vec![0, 5 * mb], vec![5 * mb, 0]];
+        let (placed, offsets) = pack_offsets(&items, 1, &shares, &common, true);
+        assert_eq!(offsets[0], 0);
+        assert_eq!(offsets[1], 5 * mb);
+        let top = placed[0].iter().map(|p| p.1).max().unwrap_or(0);
+        assert_eq!(top, 15 * mb);
+    }
+
+    #[test]
+    fn pack_offsets_keeps_disjoint_offsets_when_common_bytes_are_zero() {
+        let mb = 1u64 << 20;
+        let items = [
+            PackItem { address: 0x1000, size: 4 * mb, alignment: 64 << 10, heap: 0, bytes: 4 * mb },
+            PackItem { address: 0x2000, size: 4 * mb, alignment: 64 << 10, heap: 0, bytes: 4 * mb },
+        ];
+        let shares = vec![vec![false, true], vec![true, false]];
+        let common = vec![vec![0, 0], vec![0, 0]];
+        let (_, offsets) = pack_offsets(&items, 1, &shares, &common, true);
+        assert_eq!(offsets[0], 0);
+        assert_eq!(offsets[1], 4 * mb);
     }
 }
