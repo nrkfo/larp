@@ -90,6 +90,8 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    /// A 16-bit float (DXIL's native low precision).
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -169,6 +171,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -296,6 +299,8 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// The module uses 16-bit types natively: its data layout says so.
+    pub native16: bool,
 }
 
 impl Module {
@@ -353,6 +358,9 @@ impl Module {
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
     }
@@ -402,6 +410,10 @@ impl Module {
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
         self.constant(t, Const::Float(bits))
+    }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Float(u32::from(bits)))
     }
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
@@ -1196,6 +1208,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -1224,11 +1237,13 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        // DXC's two layouts: 16-bit types native, or minimum precision.
+        let layout: &[u8] = if self.native16 {
+            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record_bytes(3, &[], layout);
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
@@ -2023,5 +2038,24 @@ mod pixel_discard_tests {
         assert!(matches!(module.blocks[normal].term, Some(Term::Br(_))));
         assert_eq!(reachable_returns(&module).len(), 3);
         assert!(!module.write().is_empty());
+    }
+
+    #[test]
+    fn native_f16_usage_and_layout() {
+        let mut module = Module::default();
+        let void = module.void();
+        let fty = module.func_ty(void, vec![]);
+        let _ = module.function("main", fty, None, true);
+        let entry = module.new_block();
+        let f = module.f32(1.5f32.to_bits());
+        let hty = module.half();
+        let i16t = module.int(16);
+        let h = module.cast(entry, Cast::FpTrunc, f, hty);
+        let _ = module.cast(entry, Cast::Bitcast, h, i16t);
+        module.terminate(entry, Term::Ret);
+        assert!(module.usage().native16);
+        module.native16 = true;
+        let bytes = module.write();
+        assert!(!bytes.is_empty());
     }
 }
