@@ -26,8 +26,9 @@ mod menu;
 mod share;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -1190,6 +1191,156 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
         .and_then(Opt::written)
 }
 
+const AUTO_LOD_STEPS: [f64; 4] = [1.00, 0.80, 0.65, 0.50];
+const AUTO_LOD_DOWN_HOLD: Duration = Duration::from_millis(1500);
+const AUTO_LOD_DOWN_COOLDOWN: Duration = Duration::from_secs(3);
+const AUTO_LOD_UP_HOLD: Duration = Duration::from_secs(8);
+const AUTO_LOD_UP_COOLDOWN: Duration = Duration::from_secs(6);
+const AUTO_LOD_EMA_ALPHA: f64 = 0.15;
+
+static AUTO_LOD_TARGET_FPS: OnceLock<Option<f64>> = OnceLock::new();
+static AUTO_LOD_MULT: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static AUTO_LOD_DIRTY: AtomicBool = AtomicBool::new(false);
+static AUTO_LOD_LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+static AUTO_LOD: Mutex<AutoLodGovernor> = Mutex::new(AutoLodGovernor::new());
+
+fn parse_auto_lod_fps(raw: &str) -> Option<f64> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "" | "0" | "false" | "off" | "no" => None,
+        "1" | "true" | "on" | "yes" => Some(30.0),
+        _ => s
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (24.0..=120.0).contains(v)),
+    }
+}
+
+fn auto_lod_target_fps() -> Option<f64> {
+    *AUTO_LOD_TARGET_FPS.get_or_init(|| {
+        let parsed = std::env::var("LARP_AUTO_LOD").ok().and_then(|v| parse_auto_lod_fps(&v));
+        if let Some(fps) = parsed {
+            tracing::info!(
+                target_fps = fps,
+                "settings: adaptive draw_scale enabled (LARP_AUTO_LOD)"
+            );
+        }
+        parsed
+    })
+}
+
+fn auto_lod_mult() -> f64 {
+    f64::from(f32::from_bits(AUTO_LOD_MULT.load(Ordering::Relaxed)))
+}
+
+fn effective_draw_scale(opts: &[Opt], auto_mult: f64) -> Option<f64> {
+    let user = draw_scale_value(opts);
+    if auto_mult >= 0.999 {
+        user
+    } else {
+        Some((user.unwrap_or(1.0) * auto_mult).clamp(0.35, 1.50))
+    }
+}
+
+/// Hysteresis state machine that adapts `draw_scale` downward when smoothed
+/// frame time approaches the target budget (e.g. 33.3 ms for 30 FPS) and
+/// restores it smoothly once headroom returns.
+#[derive(Debug, Clone, Copy)]
+struct AutoLodGovernor {
+    step: usize,
+    ema_ms: f64,
+    last_sample: Option<Instant>,
+    slow_since: Option<Instant>,
+    fast_since: Option<Instant>,
+    last_change: Option<Instant>,
+}
+
+impl AutoLodGovernor {
+    const fn new() -> Self {
+        Self {
+            step: 0,
+            ema_ms: 0.0,
+            last_sample: None,
+            slow_since: None,
+            fast_since: None,
+            last_change: None,
+        }
+    }
+
+    fn cooldown_elapsed(&self, now: Instant, cooldown: Duration) -> bool {
+        self.last_change
+            .is_none_or(|last| now.saturating_duration_since(last) >= cooldown)
+    }
+
+    fn observe(&mut self, now: Instant, target_fps: f64) -> Option<f64> {
+        let Some(prev) = self.last_sample.replace(now) else {
+            return None;
+        };
+        let dt_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+        // Ignore pauses/alt-tabs (>250 ms) or duplicate timestamps (<0.5 ms).
+        if !(0.5..=250.0).contains(&dt_ms) {
+            self.slow_since = None;
+            self.fast_since = None;
+            return None;
+        }
+        self.ema_ms = if self.ema_ms <= 0.0 {
+            dt_ms
+        } else {
+            self.ema_ms * (1.0 - AUTO_LOD_EMA_ALPHA) + dt_ms * AUTO_LOD_EMA_ALPHA
+        };
+        let target_ms = 1000.0 / target_fps;
+        let down_ms = target_ms * 0.96;
+        let up_ms = target_ms * 0.80;
+
+        if self.ema_ms > down_ms {
+            self.fast_since = None;
+            let since = *self.slow_since.get_or_insert(now);
+            if self.step + 1 < AUTO_LOD_STEPS.len()
+                && now.saturating_duration_since(since) >= AUTO_LOD_DOWN_HOLD
+                && self.cooldown_elapsed(now, AUTO_LOD_DOWN_COOLDOWN)
+            {
+                self.step += 1;
+                self.slow_since = None;
+                self.last_change = Some(now);
+                return Some(AUTO_LOD_STEPS[self.step]);
+            }
+            return None;
+        }
+
+        self.slow_since = None;
+        if self.ema_ms < up_ms && self.step > 0 {
+            let since = *self.fast_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= AUTO_LOD_UP_HOLD
+                && self.cooldown_elapsed(now, AUTO_LOD_UP_COOLDOWN)
+            {
+                self.step -= 1;
+                self.fast_since = None;
+                self.last_change = Some(now);
+                return Some(AUTO_LOD_STEPS[self.step]);
+            }
+        } else {
+            self.fast_since = None;
+        }
+        None
+    }
+}
+
+fn tick_auto_lod() {
+    let Some(target_fps) = auto_lod_target_fps() else {
+        return;
+    };
+    let frame = larp_gpu::frame::current();
+    if frame == 0 || AUTO_LOD_LAST_FRAME.swap(frame, Ordering::Relaxed) == frame {
+        return;
+    }
+    let mut gov = AUTO_LOD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(new_mult) = gov.observe(Instant::now(), target_fps) {
+        AUTO_LOD_MULT.store((new_mult as f32).to_bits(), Ordering::Relaxed);
+        AUTO_LOD_DIRTY.store(true, Ordering::Release);
+        QUEUED.store(true, Ordering::Release);
+    }
+}
+
 /// Scales un-overridden draw-distance fields (`object_detail_distance`, `grass_lod`,
 /// and inverse `small_cull_threshold` for `< 1.0`) from their captured base `o.title`,
 /// or restores `o.title` when `scale` is `None`.
@@ -1252,7 +1403,7 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
-    let draw_scale = draw_scale_value(&s.opts);
+    let draw_scale = effective_draw_scale(&s.opts, auto_lod_mult());
     let mut ours = Vec::new();
     for o in &mut s.opts {
         if o.def.key == LOD_KEY {
@@ -1368,6 +1519,7 @@ pub unsafe fn asking(manager: usize) {
 unsafe fn hand_over(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
+    tick_auto_lod();
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -1421,10 +1573,19 @@ unsafe fn hand_over(manager: usize) {
             }
         }
     }
-    if recalc_draw_scale {
-        let scale = draw_scale_value(&s.opts);
+    let auto_dirty = AUTO_LOD_DIRTY.swap(false, Ordering::AcqRel);
+    if recalc_draw_scale || auto_dirty {
+        let mult = auto_lod_mult();
+        let scale = effective_draw_scale(&s.opts, mult);
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
+        if auto_dirty && !recalc_draw_scale {
+            given.push(format!(
+                "auto_lod={}% (eff={}%)",
+                (mult * 100.0).round() as u32,
+                (scale.unwrap_or(1.0) * 100.0).round() as u32
+            ));
+        }
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
@@ -1474,13 +1635,15 @@ fn thread() -> String {
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, apply_draw_scale, applying,
-        asking, env, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, parse_scale_env,
-        put, state, test_globals,
+        AutoLodGovernor, LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State,
+        apply_draw_scale, applying, asking, effective_draw_scale, env, file, get, legacy_ui_size,
+        lod_hold, lod_say, menu, parse, parse_auto_lod_fps, parse_scale_env, put, state,
+        test_globals,
     };
 
     #[test]
@@ -1996,5 +2159,78 @@ mod tests {
             assert!((get(block, grass_def.target).unwrap() - 1.0).abs() < 1e-6);
             assert!((get(block, cull_def.target).unwrap() - 1.0).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn auto_lod_parses_env_flags_and_fps() {
+        assert_eq!(parse_auto_lod_fps(""), None);
+        assert_eq!(parse_auto_lod_fps("0"), None);
+        assert_eq!(parse_auto_lod_fps("off"), None);
+        assert_eq!(parse_auto_lod_fps("1"), Some(30.0));
+        assert_eq!(parse_auto_lod_fps("true"), Some(30.0));
+        assert_eq!(parse_auto_lod_fps("40"), Some(40.0));
+        assert_eq!(parse_auto_lod_fps("60"), Some(60.0));
+        assert_eq!(parse_auto_lod_fps("10"), None);
+        assert_eq!(parse_auto_lod_fps("240"), None);
+    }
+
+    #[test]
+    fn auto_lod_governor_steps_down_on_slow_frames_and_recovers() {
+        let mut gov = AutoLodGovernor::new();
+        let mut t = Instant::now();
+        // Prime first sample.
+        assert_eq!(gov.observe(t, 30.0), None);
+        // Feed 36 ms frames (~27.8 FPS, > 32 ms down threshold) for ~2 s.
+        let mut lowered = None;
+        for _ in 0..60 {
+            t += Duration::from_millis(36);
+            if let Some(m) = gov.observe(t, 30.0) {
+                lowered = Some(m);
+                break;
+            }
+        }
+        assert_eq!(lowered, Some(0.80));
+
+        // Feed fast 22 ms frames (~45 FPS, < 26.6 ms up threshold) for ~10 s.
+        let mut recovered = None;
+        for _ in 0..500 {
+            t += Duration::from_millis(22);
+            if let Some(m) = gov.observe(t, 30.0) {
+                recovered = Some(m);
+                break;
+            }
+        }
+        assert_eq!(recovered, Some(1.00));
+    }
+
+    #[test]
+    fn effective_draw_scale_respects_user_base_and_clamps() {
+        let draw_def = find("draw_scale");
+        let pick_75 = draw_def.choices.iter().position(|c| (c.value - 0.75).abs() < 1e-6);
+        let opts_default = vec![Opt {
+            def: draw_def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env: None,
+            env_var: None,
+        }];
+        assert_eq!(effective_draw_scale(&opts_default, 1.0), None);
+        assert!((effective_draw_scale(&opts_default, 0.80).unwrap() - 0.80).abs() < 1e-6);
+
+        let opts_user = vec![Opt {
+            def: draw_def,
+            wanted: pick_75,
+            running: pick_75,
+            queued: None,
+            title: None,
+            env: None,
+            env_var: None,
+        }];
+        assert!((effective_draw_scale(&opts_user, 1.0).unwrap() - 0.75).abs() < 1e-6);
+        assert!((effective_draw_scale(&opts_user, 0.80).unwrap() - 0.60).abs() < 1e-6);
+        // Never drops below safe 0.35 floor.
+        assert!((effective_draw_scale(&opts_user, 0.20).unwrap() - 0.35).abs() < 1e-6);
     }
 }
