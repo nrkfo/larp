@@ -1185,7 +1185,7 @@ mod tests {
 
 #[cfg(test)]
 mod tiled_shadow_tests {
-    use super::stripped_gone_of;
+    use super::{idle_lds_reads_of, stripped_gone_of};
 
     /// The nine tiled shadow programs this test names: a stripped form of any of them keeps its
     /// marks. On a 32-lane host three (`d7db57731ada919b`, `b4b0427232707598`,
