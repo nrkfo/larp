@@ -188,7 +188,7 @@ fn look() -> (Option<Figures>, u64) {
     let figures = l.figures;
     let heaps = l.heaps;
     let gov_change = if dynamic_vram_enabled() && TEXTURE_DROP_PLACED.load(Relaxed) {
-        l.governor.step(figures, now)
+        l.governor.step_with_mode(figures, now, dynamic_tex_enabled())
     } else {
         None
     };
@@ -228,9 +228,14 @@ static AUTO_TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
 static TEXTURE_DROP_PLACED: AtomicBool = AtomicBool::new(false);
 
 static DYNAMIC_VRAM_ON: OnceLock<bool> = OnceLock::new();
+static DYNAMIC_TEX_ON: OnceLock<bool> = OnceLock::new();
 
 const HARD_OVER_BUDGET_HOLD: Duration = Duration::from_secs(2);
 const HARD_OVER_BUDGET_COOLDOWN: Duration = Duration::from_secs(4);
+const PREEMPTIVE_VRAM_PCT: u128 = 88;
+const PREEMPTIVE_RECOVER_PCT: u128 = 78;
+const PREEMPTIVE_HOLD: Duration = Duration::from_millis(1500);
+const PREEMPTIVE_COOLDOWN: Duration = Duration::from_secs(4);
 const RECOVERY_HOLD: Duration = Duration::from_secs(15);
 const RECOVERY_COOLDOWN: Duration = Duration::from_secs(10);
 const RECOVERY_MARGIN_MIN: u64 = 512 << 20;
@@ -242,6 +247,7 @@ const RECOVERY_MARGIN_MAX: u64 = 1024 << 20;
 struct DynamicGovernor {
     level: u32,
     over_budget_since: Option<Instant>,
+    preemptive_since: Option<Instant>,
     under_recovery_since: Option<Instant>,
     last_change: Option<Instant>,
 }
@@ -251,6 +257,7 @@ impl DynamicGovernor {
         Self {
             level: 0,
             over_budget_since: None,
+            preemptive_since: None,
             under_recovery_since: None,
             last_change: None,
         }
@@ -258,6 +265,7 @@ impl DynamicGovernor {
 
     fn reset_sustained(&mut self) {
         self.over_budget_since = None;
+        self.preemptive_since = None;
         self.under_recovery_since = None;
     }
 
@@ -266,13 +274,24 @@ impl DynamicGovernor {
             .is_none_or(|last| now.saturating_duration_since(last) >= cooldown)
     }
 
+    #[cfg(test)]
     fn step(&mut self, figures: Option<Figures>, now: Instant) -> Option<(u32, u32, &'static str)> {
+        self.step_with_mode(figures, now, false)
+    }
+
+    fn step_with_mode(
+        &mut self,
+        figures: Option<Figures>,
+        now: Instant,
+        preemptive: bool,
+    ) -> Option<(u32, u32, &'static str)> {
         let Some(f) = figures.filter(|f| f.budget > 0) else {
             self.reset_sustained();
             return None;
         };
 
         if f.used > f.budget {
+            self.preemptive_since = None;
             self.under_recovery_since = None;
             let since = *self.over_budget_since.get_or_insert(now);
             if self.level < MOST_TEXTURE_DROP
@@ -289,8 +308,29 @@ impl DynamicGovernor {
         }
 
         self.over_budget_since = None;
+        if preemptive
+            && self.level == 0
+            && u128::from(f.used) * 100 >= u128::from(f.budget) * PREEMPTIVE_VRAM_PCT
+        {
+            self.under_recovery_since = None;
+            let since = *self.preemptive_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= PREEMPTIVE_HOLD
+                && self.cooldown_elapsed(now, PREEMPTIVE_COOLDOWN)
+            {
+                let old = self.level;
+                self.level = 1;
+                self.reset_sustained();
+                self.last_change = Some(now);
+                return Some((old, self.level, "preemptive >=88% VRAM"));
+            }
+            return None;
+        }
+
+        self.preemptive_since = None;
         let recovery_margin = (f.budget / 6).clamp(RECOVERY_MARGIN_MIN, RECOVERY_MARGIN_MAX);
-        if f.used.saturating_add(recovery_margin) <= f.budget {
+        let below_preemptive_recover = !preemptive
+            || u128::from(f.used) * 100 <= u128::from(f.budget) * PREEMPTIVE_RECOVER_PCT;
+        if f.used.saturating_add(recovery_margin) <= f.budget && below_preemptive_recover {
             if self.level > 0 {
                 let since = *self.under_recovery_since.get_or_insert(now);
                 if now.saturating_duration_since(since) >= RECOVERY_HOLD
@@ -317,6 +357,17 @@ pub fn dynamic_vram_enabled() -> bool {
     *DYNAMIC_VRAM_ON.get_or_init(|| {
         !std::env::var("LARP_DYNAMIC_VRAM").ok().is_some_and(|v| {
             matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+        })
+    })
+}
+
+/// Opt-in preemptive VRAM texture drop (`LARP_DYNAMIC_TEX=1`): steps texture
+/// detail down by 1 band at >=88% DXGI budget before WDDM starts evicting heaps
+/// to system RAM, and recovers once usage drops <=78%.
+pub fn dynamic_tex_enabled() -> bool {
+    *DYNAMIC_TEX_ON.get_or_init(|| {
+        std::env::var("LARP_DYNAMIC_TEX").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
         })
     })
 }
@@ -594,6 +645,31 @@ mod placement_budget_tests {
         let t1 = t0 + HARD_OVER_BUDGET_HOLD + Duration::from_secs(1);
         assert_eq!(gov.step(healthy, t1), None);
         let rec = gov.step(healthy, t1 + RECOVERY_HOLD);
+        assert_eq!(rec.map(|(o, n, _)| (o, n)), Some((1, 0)));
+    }
+
+    #[test]
+    fn dynamic_governor_preemptive_drops_at_88_pct_and_recovers_below_78_pct() {
+        let mut gov = DynamicGovernor::new();
+        let t0 = Instant::now();
+        let budget = 7000 << 20;
+        // 90% of budget: triggers preemptive drop 0 -> 1 after PREEMPTIVE_HOLD.
+        let high = Some(Figures { budget, system: budget, used: 6300 << 20 });
+        assert_eq!(gov.step_with_mode(high, t0, true), None);
+        let drop1 = gov.step_with_mode(high, t0 + PREEMPTIVE_HOLD, true);
+        assert_eq!(drop1.map(|(o, n, _)| (o, n)), Some((0, 1)));
+
+        // Still 82% of budget: inside hysteresis band (78%..88%), must not recover yet.
+        let mid = Some(Figures { budget, system: budget, used: 5740 << 20 });
+        let t1 = t0 + PREEMPTIVE_HOLD + Duration::from_secs(1);
+        assert_eq!(gov.step_with_mode(mid, t1, true), None);
+        assert_eq!(gov.step_with_mode(mid, t1 + RECOVERY_HOLD, true), None);
+
+        // 75% of budget: recovers 1 -> 0 after RECOVERY_HOLD.
+        let low = Some(Figures { budget, system: budget, used: 5250 << 20 });
+        let t2 = t1 + RECOVERY_HOLD + Duration::from_secs(1);
+        assert_eq!(gov.step_with_mode(low, t2, true), None);
+        let rec = gov.step_with_mode(low, t2 + RECOVERY_HOLD, true);
         assert_eq!(rec.map(|(o, n, _)| (o, n)), Some((1, 0)));
     }
 }

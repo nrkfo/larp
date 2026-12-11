@@ -613,6 +613,19 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+/// Default DirectStorage worker count. Because workers run at
+/// `THREAD_PRIORITY_NORMAL` to prevent streaming starvation, cap <=12-thread
+/// (6-core and smaller) CPUs to half their hardware threads (at least 2) so
+/// BCPack decompression never preempts the game/render threads on 32 GiB hosts.
+fn default_dstorage_workers(ram_gib: Option<u64>, parallelism: usize) -> usize {
+    let base = dstorage_workers_for(ram_gib, parallelism);
+    if parallelism > 0 && parallelism <= 12 {
+        base.min(parallelism.div_ceil(2).max(2))
+    } else {
+        base
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -641,7 +654,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+        let default_workers = default_dstorage_workers(total_ram_gib(), parallelism);
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -1883,6 +1896,19 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(None, 12), 8);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    }
+
+    #[test]
+    fn default_dstorage_workers_leaves_cpu_headroom_on_six_core_hosts() {
+        // 6-core / 12-thread CPU with 32 GiB RAM: cap to 6 workers instead of 12.
+        assert_eq!(default_dstorage_workers(Some(32), 12), 6);
+        assert_eq!(default_dstorage_workers(Some(32), 8), 4);
+        assert_eq!(default_dstorage_workers(Some(32), 4), 2);
+        // 16 GiB RAM already caps to 4 workers (< 6).
+        assert_eq!(default_dstorage_workers(Some(16), 12), 4);
+        // 8-core / 16-thread CPU keeps full memory_cap(32) = 12.
+        assert_eq!(default_dstorage_workers(Some(32), 16), 12);
+        assert_eq!(default_dstorage_workers(Some(16), 0), 1);
     }
 
     fn test_lanes(staging: u64) -> Lanes {

@@ -45,10 +45,12 @@ const VERSION: &[u8] = b"warm-manifest-v1";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
+/// [`load`]'s word for a manifest of another identity.
+const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 20] = [
+const RUNTIME_ONLY: [&str; 23] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -69,9 +71,32 @@ const RUNTIME_ONLY: [&str; 20] = [
     "LARP_DEFER_THREADS",
     "LARP_MAX_TEX_DIM",
     "LARP_DYNAMIC_VRAM",
+    "LARP_DYNAMIC_TEX",
+    "LARP_AUTO_LOD",
+    "LARP_ALIAS_OVERLAP_LIMIT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Nor do these folders and files, which say where larp keeps or finds
+/// things outside the title's pipelines: its data, the blobs' folder (which
+/// is in the identity as the folder itself), captures, the input script,
+/// controls, and the upscaler, frame generation and pad libraries. Moving
+/// one, or writing it with quotes, kept no manifest before. Not
+/// `LARP_SHADER_REPLACE`, whose replacements a description is made from, nor
+/// `LARP_GAME_DIR`, the title itself.
+const PLACES: [&str; 11] = [
+    "LARP_DATA_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_CAPTURE",
+    "LARP_INPUT_SCRIPT",
+    "LARP_CONTROLS_INI",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_DITTOSR_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_SDL_PATH",
+    "LARP_MFG_UNLOCKER_DLL",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,7 +193,7 @@ pub(crate) fn load() {
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            None => (Entries::new(), STALE),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
         Err(e) => {
@@ -184,6 +209,14 @@ pub(crate) fn load() {
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
         tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+    } else if found == STALE {
+        // Every pipeline is then described again (a minute or more): say
+        // so where a release build's log shows it.
+        tracing::info!(
+            ?mode,
+            ms,
+            "pipeline warm manifest: made under another build, driver or LARP_* variables that change a pipeline; not used, written anew"
+        );
     } else {
         tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
@@ -546,6 +579,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
+        && !PLACES.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
@@ -659,6 +693,34 @@ mod tests {
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
+        for place in PLACES {
+            assert!(!affects_blobs(OsStr::new(place)), "{place}");
+        }
+    }
+
+    /// A run with its data, captures and input script somewhere else (as a
+    /// test harness or a second install does) keeps the manifest.
+    #[test]
+    fn moving_larps_own_folders_reuses_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let mut moved = base.clone();
+        moved.env.extend(blob_env(
+            [
+                ("LARP_DATA_DIR", "D:\\runs\\a\\data"),
+                ("LARP_CAPTURE", "\"D:\\runs\\a\\cap\""),
+                ("LARP_INPUT_SCRIPT", "0:A;3:A"),
+                ("LARP_DLSS_PATH", "D:\\dlss"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        let entries = decode(&bytes, &moved.identity()).expect("a folder invalidated the manifest");
+        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        // A shader replacement folder still does.
+        let mut replaced = base.clone();
+        replaced.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("D:\\r"))].into_iter()));
+        assert!(decode(&bytes, &replaced.identity()).is_none());
     }
 
     fn name(n: u8) -> [u8; 16] {

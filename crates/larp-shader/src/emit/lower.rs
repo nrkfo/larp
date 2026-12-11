@@ -5493,6 +5493,26 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        // Native halves (`shader::NATIVE16`): `fptrunc` rounds to nearest even, as below.
+        if super::native_16bit() {
+            let (h, i16t, i32t, f32t) =
+                (self.s.m.half(), self.s.m.int(16), self.s.t.i32, self.s.t.f32);
+            let f = if self.s.m.type_of(f) == f32t { f } else { self.as_float(f) };
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, h);
+            let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+            let bits = self.s.m.cast(c, Cast::ZExt, bits, i32t);
+            if !rtz {
+                return bits;
+            }
+            // Toward zero: one step down in magnitude where nearest even went past `f`
+            // (an overflow to infinity included: the largest half then, as below).
+            // Ordered, so a NaN stays as it is.
+            let back = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[bits]);
+            let (back, whole) = (self.unary(6, back), self.unary(6, f));
+            let past = self.s.m.cmp(c, pred::OGT, back, whole);
+            let past = self.s.m.cast(c, Cast::ZExt, past, i32t);
+            return self.s.m.bin(c, Bin::Sub, bits, past);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -8815,6 +8835,23 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            // The console's range check gives zero for the bytes past the
+            // title's view; the whole-heap form of a table entry
+            // (`BYTES_IN_HEAP`) keeps the view's start but not its end. For
+            // the programs `by_hash::BOUNDED_SCALAR_READS` names (the mirror
+            // makeup's blur reads seven weight pairs, by a count from its
+            // constants, from a view of two), a read at an offset the code
+            // computes takes its entry as a slot alone: the host binds a raw
+            // view with the title's bounds, and D3D12 gives zero past it, also
+            // for single dwords of a wider load across its end. A read at an
+            // offset fixed in the code keeps the heap form: such offsets lie
+            // in the layout the title declared for the view. Every other
+            // program keeps the heap form.
+            if super::by_hash::current_lowering().bounded_scalar_reads
+                && !matches!(addr, V::Const(_))
+            {
+                self.note_slot(src);
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
@@ -11963,6 +12000,100 @@ impl<'a> Lower<'a> {
         Ok(f)
     }
 
+    /// Whether halves' arithmetic is computed as halves (`shader::NATIVE16` level 2): only
+    /// where MODE rounds them to nearest even, as the host's half operations do.
+    fn native_math16(&self) -> bool {
+        super::native_16bit_level() >= 2 && self.mode16 != Some(3)
+    }
+
+    /// The low 16 bits of `x` (an i32) as a half.
+    fn half_of(&mut self, x: V) -> V {
+        let (i16t, h) = (self.s.m.int(16), self.s.m.half());
+        let x = self.s.m.cast(self.cur, Cast::Trunc, x, i16t);
+        self.s.m.cast(self.cur, Cast::Bitcast, x, h)
+    }
+
+    /// A half's bits in the low 16 bits of an i32, the high ones zero.
+    fn half_bits(&mut self, h: V) -> V {
+        let i16t = self.s.m.int(16);
+        let x = self.s.m.cast(self.cur, Cast::Bitcast, h, i16t);
+        self.s.m.cast(self.cur, Cast::ZExt, x, self.s.t.i32)
+    }
+
+    /// DXIL's unary operation `op` on a half (FAbs 6, Saturate 7).
+    fn unary16(&mut self, op: u32, x: V) -> V {
+        let h = self.s.m.half();
+        self.s.op(self.cur, "unary.f16", Attr::ReadNone, h, op, &[x])
+    }
+
+    /// `a × b + c` in halves (DXIL's FMad: RDNA2/3 and NVIDIA fuse it, as the console's
+    /// `v_fma_f16` is).
+    fn fmad16(&mut self, a: V, b: V, c: V) -> V {
+        let h = self.s.m.half();
+        self.s.op(self.cur, "tertiary.f16", Attr::ReadNone, h, 46, &[a, b, c])
+    }
+
+    /// `-x` for a half.
+    fn neg16(&mut self, x: V) -> V {
+        let z = self.s.m.f16(0x8000);
+        self.s.m.bin(self.cur, Bin::Sub, z, x)
+    }
+
+    /// An f16 source as a half, with its abs/neg modifiers ([`Self::half_fsrc`] as halves).
+    fn half_hsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let h = self.half_src(inst, k)?;
+        let mut x = self.half_of(h);
+        if v.abs >> k & 1 != 0 {
+            x = self.unary16(6, x);
+        }
+        if v.neg >> k & 1 != 0 {
+            x = self.neg16(x);
+        }
+        Ok(x)
+    }
+
+    /// [`Self::valu16_op`]'s sums, differences, products and multiply-adds of halves,
+    /// computed as halves (`shader::NATIVE16` level 2): each rounds once to nearest even,
+    /// as the f32 path's one narrowing does.
+    fn valu16_native(&mut self, inst: &Inst, name: &str, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let c = self.cur;
+        let (a, b) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
+        let r = match name {
+            "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+            "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+            "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+            "v_mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+            "v_fmac_f16" | "v_mac_f16" => {
+                // The accumulator is the destination's half that is written.
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err("an accumulator");
+                };
+                let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                let x = if v.opsel >> 3 & 1 != 0 {
+                    let k16 = self.s.m.i32(16);
+                    self.s.m.bin(c, Bin::LShr, x, k16)
+                } else {
+                    x
+                };
+                let acc = self.half_of(x);
+                self.fmad16(a, b, acc)
+            }
+            _ => {
+                let acc = self.half_hsrc(inst, 2)?;
+                self.fmad16(a, b, acc)
+            }
+        };
+        let r = if v.clamp { self.unary16(7, r) } else { r };
+        let bits = self.half_bits(r);
+        self.write_half(inst, bits, guard)
+    }
+
     /// Writes a 16-bit result (low bits of `x`) into the destination's low
     /// half, or its high half with op_sel bit 3 (or an SDWA WORD_1 select);
     /// the other half is kept (GFX10).
@@ -12108,6 +12239,22 @@ impl<'a> Lower<'a> {
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
+        }
+        if v.omod == 0
+            && matches!(
+                name,
+                "v_add_f16"
+                    | "v_sub_f16"
+                    | "v_subrev_f16"
+                    | "v_mul_f16"
+                    | "v_fma_f16"
+                    | "v_fmac_f16"
+                    | "v_mad_f16"
+                    | "v_mac_f16"
+            )
+            && self.native_math16()
+        {
+            return self.valu16_native(inst, name, guard);
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -12401,8 +12548,32 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
+        // Sums, products and multiply-adds as halves (`shader::NATIVE16` level 2), as
+        // [`Self::valu16_native`]; the maximum and minimum keep the f32 path's zero order.
+        let native = matches!(op, "add_f16" | "mul_f16" | "fma_f16") && self.native_math16();
         let mut halves = Vec::new();
         for high in [false, true] {
+            if native {
+                let mut xs = Vec::new();
+                for k in 0..n {
+                    let h = self.packed_src(inst, k, high, true)?;
+                    let mut x = self.half_of(h);
+                    if (if high { v.neg_hi } else { v.neg }) >> k & 1 != 0 {
+                        x = self.neg16(x);
+                    }
+                    xs.push(x);
+                }
+                let mut r = match op {
+                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    _ => self.fmad16(xs[0], xs[1], xs[2]),
+                };
+                if v.clamp {
+                    r = self.unary16(7, r);
+                }
+                halves.push(self.half_bits(r));
+                continue;
+            }
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;

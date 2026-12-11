@@ -925,6 +925,14 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
     }
 }
 
+/// The first `len` UTF-16 units of `buf`, clamped to `buf`'s length.
+/// `GetModuleFileNameW`'s contract says `len` never exceeds the buffer, but a
+/// crash reporter must never panic: an unexpected `len` is clamped instead of
+/// indexing out of range.
+fn path_name(buf: &[u16], len: usize) -> &[u16] {
+    &buf[..len.min(buf.len())]
+}
+
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
@@ -946,7 +954,7 @@ fn module_of(address: usize) -> Option<String> {
     let mut path = [0u16; 260];
     // SAFETY: `module` is a loaded module; the buffer length is passed.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..len as usize]);
+    let path = String::from_utf16_lossy(path_name(&path, len as usize));
     let name = path.rsplit('\\').next().unwrap_or(&path);
     Some(format!("{name}+{:#x}", address - module as usize))
 }
@@ -1202,5 +1210,24 @@ mod clwb_loop_tests {
         assert!(unsafe { emulate_amd_only(&mut ptrs) });
         assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
         assert_eq!(ctx.0.Rax, 0);
+    }
+}
+
+#[cfg(test)]
+mod path_name_tests {
+    use super::*;
+
+    #[test]
+    fn path_name_clamps_to_buffer() {
+        let buf = [7u16; 260];
+        // Valid length: the first `len` units, unchanged.
+        let got = path_name(&buf, 10);
+        assert_eq!(got.len(), 10);
+        assert!(got.iter().all(|&u| u == 7));
+        // An out-of-range `len` would panic on `&buf[..len]` without the
+        // clamp; now the whole buffer comes back.
+        assert_eq!(path_name(&buf, 300).len(), 260);
+        assert_eq!(path_name(&buf, 260).len(), 260);
+        assert_eq!(path_name(&buf, 0).len(), 0);
     }
 }

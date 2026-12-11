@@ -3255,6 +3255,22 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
         }
+        // Native 16-bit shader types where the host GPU supports them (the console's halves).
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let native16 = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut o4).cast(),
+                size_of_val(&o4) as u32,
+            )
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool();
+        larp_shader::emit::set_native_16bit(native16);
+        tracing::info!(
+            supported = native16,
+            level = larp_shader::emit::native_16bit_level(),
+            "host device: 16-bit shader types (LARP_NATIVE_F16)"
+        );
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -17568,6 +17584,29 @@ impl Host {
             // and before blending `over` planes (so hudless resolution always matches the back buffer).
             let xefg_active = !streamline && crate::xefg::presents();
             let xefg_hudless = if xefg_active { crate::hudless::presented(&shown.texture) } else { None };
+            // Intel's swap chain is told the HUD-less picture's state as a legacy one (COPY_SOURCE)
+            // and moves it with legacy barriers from that state and back, so when `texture` is tagged
+            // directly it must be in exact COPY_SOURCE layout (on AMD a legacy barrier from another
+            // layout like COMMON/GENERIC_READ can leave compression metadata wrong).
+            let xefg_uses_bare = xefg_hudless.is_some() && over.is_empty();
+            let exact: Vec<[crate::barriers::Texture; 2]> = if xefg_active && whole && !xefg_uses_bare {
+                shown
+                    .layouts()
+                    .into_iter()
+                    .filter(|&(_, layout)| {
+                        layout != crate::barriers::LAYOUT_COPY_SOURCE
+                            && crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE)
+                    })
+                    .map(|(sub, layout)| {
+                        crate::barriers::around(texture, sub, layout, crate::barriers::ACCESS_COPY_SOURCE)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !exact.is_empty() {
+                crate::barriers::record_textures(list, &exact.iter().map(|b| b[0]).collect::<Vec<_>>());
+            }
             let mut xefg_lease = None;
             if xefg_active && whole {
                 if let Some(ref bare) = xefg_hudless && over.is_empty() {
@@ -17624,6 +17663,9 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
+            if !exact.is_empty() {
+                crate::barriers::record_textures(list, &exact.iter().map(|b| b[1]).collect::<Vec<_>>());
+            }
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);

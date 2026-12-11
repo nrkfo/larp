@@ -519,3 +519,12 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn the_save_queue_takes_blobs_up_to_its_cap_and_any_one_when_empty() {
+    // An empty queue takes any one blob, even one bigger than the cap.
+    assert!(!queue_full(0, QUEUE_CAP * 2));
+    assert!(!queue_full(QUEUE_CAP - 100, 100));
+    assert!(queue_full(QUEUE_CAP - 100, 101));
+    assert!(queue_full(QUEUE_CAP, 1));
+}

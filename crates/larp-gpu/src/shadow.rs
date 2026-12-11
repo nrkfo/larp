@@ -1730,6 +1730,11 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    let [entries, mb, peak_mb, not_kept] = crate::pipeline::save_queue();
+    tracing::info!(
+        "  compiled pipelines waiting to be saved on disk {entries} ({mb} MB), at most {peak_mb} MB; not saved as \
+         that queue was full {not_kept}"
+    );
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
