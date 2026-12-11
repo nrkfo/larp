@@ -281,7 +281,7 @@ pub(crate) struct Geometry {
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// How far translations use DXIL's native 16-bit types, where the host runs them
-/// (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`), as `LARP_NATIVE_F16` says (default 2):
+/// (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`), as `LARP_NATIVE_F16` says (default 0, opt-in):
 /// 0 not at all; 1 for narrowing an f32 to a half (one conversion instead of about forty
 /// integer instructions on its bits); 2 also for the sums, differences, products and fused
 /// multiply-adds of halves, computed as halves instead of through f32.
@@ -292,7 +292,7 @@ pub fn set_native_16bit(supported: bool) {
     let wanted = std::env::var("LARP_NATIVE_F16")
         .ok()
         .and_then(|v| v.trim().parse::<u8>().ok())
-        .map_or(2, |l| l.min(2));
+        .map_or(0, |l| l.min(2));
     NATIVE16.store(if supported { wanted } else { 0 }, std::sync::atomic::Ordering::Relaxed);
 }
 
